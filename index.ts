@@ -1,6 +1,7 @@
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
+import { ManagedTunnel } from "./managed";
 
 const provider = "vpn-for-omp";
 
@@ -31,7 +32,18 @@ function assertProxyAllowed() {
 }
 
 export default function vpnForOmp(pi: ExtensionAPI) {
-  const proxy = endpoint(process.env.OMP_VPN_PROXY, true).origin;
+  const rawProxy = process.env.OMP_VPN_PROXY;
+  const proxyUrl = endpoint(rawProxy, true);
+  const proxy = proxyUrl.origin;
+  const file = process.env.OMP_VPN_SUBSCRIPTION_FILE;
+  const binary = process.env.OMP_VPN_SING_BOX;
+  const selection = process.env.OMP_VPN_SUBSCRIPTION_INDEX;
+  const managed = file || binary || selection
+    ? new ManagedTunnel(binary || "", file || "", Number(selection), Number(proxyUrl.port))
+    : undefined;
+  if (managed && !/^http:\/\/127\.0\.0\.1:\d+\/?$/.test(rawProxy || "")) {
+    throw new Error("vpn-for-omp: managed proxy requires literal 127.0.0.1 and port");
+  }
   const base = endpoint(process.env.OMP_VPN_BASE_URL);
   const modelId = process.env.OMP_VPN_MODEL;
   if (!modelId || /\s/.test(modelId)) throw new Error("vpn-for-omp: OMP_VPN_MODEL is required");
@@ -39,7 +51,7 @@ export default function vpnForOmp(pi: ExtensionAPI) {
   const contextWindow = positiveInteger("OMP_VPN_CONTEXT_WINDOW");
   const maxTokens = positiveInteger("OMP_VPN_MAX_TOKENS");
   if (maxTokens > contextWindow) throw new Error("vpn-for-omp: maxTokens exceeds contextWindow");
-  const status = `Proxy: ${provider}/${modelId} (configured HTTP/SSE via ${proxy})`;
+  const status = () => `Proxy: ${provider}/${modelId} (${managed ? "managed " + managed.status : "external configured"} via ${proxy})`;
 
   pi.registerProvider(provider, {
     baseUrl: base.href.replace(/\/$/, ""),
@@ -52,6 +64,7 @@ export default function vpnForOmp(pi: ExtensionAPI) {
     }],
     stream(model, context, options) {
       assertProxyAllowed();
+      managed?.assertReady();
       if (model.provider !== provider || model.id !== modelId ||
           model.api !== "openai-completions" || model.transport === "pi-native") {
         throw new Error("vpn-for-omp: unexpected model or transport");
@@ -61,25 +74,51 @@ export default function vpnForOmp(pi: ExtensionAPI) {
         ...options,
         fetch: (input, init) => {
           assertProxyAllowed();
+          const managedProxy = managed?.proxyOption();
+          if (managed && init && "unix" in init && init.unix) {
+            throw new Error("vpn-for-omp: Unix socket bypass is not allowed");
+          }
           const url = new URL(input instanceof Request ? input.url : input);
           if (url.origin !== base.origin || url.username || url.password) {
             throw new Error("vpn-for-omp: request origin not allowed");
           }
           return originalFetch(input, {
-            ...init, redirect: "error", proxy,
-          } as RequestInit & { proxy: string });
+            ...init, redirect: "error", proxy: managedProxy ?? proxy,
+          } as RequestInit & { proxy: string | ReturnType<ManagedTunnel["proxyOption"]> });
         },
       });
     },
   });
   pi.on("session_start", (_event, ctx) => {
-    ctx.ui.setStatus("vpn-for-omp", status);
+    ctx.ui.setStatus("vpn-for-omp", status());
   });
-  pi.on("session_shutdown", (_event, ctx) => {
+  pi.on("session_shutdown", async (_event, ctx) => {
+    await managed?.stop();
     ctx.ui.setStatus("vpn-for-omp", undefined);
   });
   pi.registerCommand("vpn-status", {
     description: "Show configured inference route (not a health probe)",
-    handler: async (_args, ctx) => ctx.ui.notify(status, "info"),
+    handler: async (_args, ctx) => ctx.ui.notify(status(), "info"),
   });
+  if (managed) {
+    pi.registerCommand("vpn-start", {
+      description: "Start the explicitly selected local sing-box profile",
+      handler: async (_args, ctx) => {
+        try {
+          assertProxyAllowed();
+          await managed.start();
+          ctx.ui.notify(status(), "info");
+        } catch { ctx.ui.notify("vpn-for-omp: managed start failed; no inference route", "error"); }
+        ctx.ui.setStatus("vpn-for-omp", status());
+      },
+    });
+    pi.registerCommand("vpn-stop", {
+      description: "Stop the owned sing-box child",
+      handler: async (_args, ctx) => {
+        try { await managed.stop(); }
+        catch { ctx.ui.notify("vpn-for-omp: child stop failed; inference blocked", "error"); }
+        ctx.ui.setStatus("vpn-for-omp", status());
+      },
+    });
+  }
 }

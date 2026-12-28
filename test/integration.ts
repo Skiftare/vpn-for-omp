@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,15 +13,16 @@ const home = join(root, "home");
 const cwd = join(root, "empty");
 await mkdir(home);
 await mkdir(cwd);
-const fixture = fileURLToPath(new URL("./proof.mjs", import.meta.url));
+const fixture = fileURLToPath(new URL("./proof.ts", import.meta.url));
 const extension = fileURLToPath(new URL("../index.ts", import.meta.url));
 const child = spawn(process.execPath, [fixture, "--serve"], {
   stdio: ["ignore", "pipe", "inherit"],
+  env: { HOME: home, PATH: process.env.PATH || "/usr/bin:/bin" },
 });
 const alternate = fileURLToPath(new URL("./alternate.ts", import.meta.url));
 let output = "";
 try {
-  const [model, proxy] = await new Promise((resolve, reject) => {
+  const [model, proxy] = await new Promise<[string, string]>((resolve, reject) => {
     const timeout = setTimeout(() => reject(new Error("fixture startup timeout")), 5000);
     child.stdout.on("data", chunk => {
       output += chunk;
@@ -31,7 +32,7 @@ try {
     });
     child.on("exit", () => { clearTimeout(timeout); reject(new Error("Fixture failed")); });
   });
-  async function run(extraEnv = {}, selector = "vpn-for-omp/synthetic", load = [extension]) {
+  async function run(extraEnv: Record<string, string> = {}, selector = "vpn-for-omp/synthetic", load: string[] = [extension]) {
     const result = spawn(bun, [cli, "--cwd", cwd, "--untrusted-project",
       "--offline", "--no-extensions", ...load.flatMap(path => ["--trusted-extension", path]),
       "--model", selector, "--smol", selector, "--slow", selector, "--plan", selector,
@@ -96,6 +97,30 @@ try {
   assert.equal((output.match(/synthetic model request:/g) || []).length, 1);
   assert.doesNotMatch(output, /direct fixture request rejected: POST/);
   console.log("PASS: missing alias key reference produces no model request");
+
+  if (process.env.OMP_TEST_SING_BOX) {
+    const file = join(root, "synthetic.txt");
+    await writeFile(file, "vless://11111111-2222-4333-8444-555555555555@127.0.0.1:1?security=tls&sni=localhost&type=tcp");
+    const managed = await run({
+      OMP_VPN_SUBSCRIPTION_FILE: file, OMP_VPN_SUBSCRIPTION_INDEX: "1",
+      OMP_VPN_SING_BOX: process.env.OMP_TEST_SING_BOX,
+    });
+    assert.notEqual(managed.code, 0);
+    assert.match(managed.stdout + managed.stderr, /managed proxy is not ready/);
+    assert.equal((output.match(/synthetic model request:/g) || []).length, 1);
+    assert.doesNotMatch(output, /direct fixture request rejected: POST/);
+    console.log("PASS: actual OMP managed alias refuses inference before explicit start");
+    const shorthand = await run({
+      OMP_VPN_SUBSCRIPTION_FILE: file, OMP_VPN_SUBSCRIPTION_INDEX: "1",
+      OMP_VPN_SING_BOX: process.env.OMP_TEST_SING_BOX,
+      OMP_VPN_PROXY: proxy.replace("127.0.0.1", "127.1"),
+    });
+    assert.notEqual(shorthand.code, 0);
+    assert.equal((output.match(/synthetic model request:/g) || []).length, 1);
+    assert.doesNotMatch(output, /direct fixture request rejected: POST/);
+    console.log("PASS: managed mode rejects non-literal loopback host");
+
+  }
 } finally {
   child.kill("SIGTERM");
   await rm(root, { recursive: true, force: true });

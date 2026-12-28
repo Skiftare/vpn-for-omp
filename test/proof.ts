@@ -2,9 +2,20 @@ import http from "node:http";
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { setTimeout as sleep } from "node:timers/promises";
+import { spawnSync } from "node:child_process";
 
-const servers = [];
-async function listen(handler) {
+// Only this local test child is cleaned. Bun may read ambient proxy variables
+// at startup, so changing them after import could mask the very behavior tested.
+const proxyKeys = Object.keys(process.env).filter(key => /^(?:https?|all|no)_proxy$|^pi_proxy(?:_|$)/i.test(key));
+if (!process.argv.includes("--serve") && proxyKeys.length) {
+  const env = { ...process.env };
+  for (const key of proxyKeys) delete env[key];
+  const child = spawnSync(process.execPath, [process.argv[1]!], { env, stdio: "inherit" });
+  process.exit(child.status ?? 1);
+}
+
+const servers: http.Server[] = [];
+async function listen(handler: http.RequestListener) {
   const server = http.createServer(handler);
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -12,14 +23,14 @@ async function listen(handler) {
   return new URL("http://127.0.0.1:" + server.address().port);
 }
 let model = 0, proxy = 0, tool = 0, cancelled = false;
-let finish;
+let finish: (() => void) | undefined;
 const serving = process.argv.includes("--serve");
 const origin = await listen((req, res) => {
   if (serving && req.url === "/alternate/v1/chat/completions" && req.headers["x-proof-proxy"] !== "1") {
     console.log("direct alternate model request");
     req.resume();
     res.writeHead(200, { "content-type": "text/event-stream" });
-    const data = (delta, finish_reason) => "data: " + JSON.stringify({
+    const data = (delta: Record<string, string>, finish_reason: string | null) => "data: " + JSON.stringify({
       id: "alternate-proof", object: "chat.completion.chunk", created: 1,
       model: "synthetic", choices: [{ index: 0, delta, finish_reason }],
     }) + "\n\n";
@@ -38,7 +49,7 @@ const origin = await listen((req, res) => {
   if (serving) {
     assert.equal(req.headers.authorization, "Bearer synthetic-only");
     req.resume();
-    const frame = (delta, finish_reason) => "data: " + JSON.stringify({
+    const frame = (delta: Record<string, string>, finish_reason: string | null) => "data: " + JSON.stringify({
       id: "local-proof", object: "chat.completion.chunk", created: 1,
       model: "synthetic", choices: [{ index: 0, delta, finish_reason }],
     }) + "\n\n";
@@ -74,7 +85,7 @@ const gateway = await listen((req, res) => {
   res.on("close", () => upstream.destroy());
   req.pipe(upstream);
 });
-function request(path, signal) {
+function request(path: string, signal: AbortSignal) {
   const target = new URL(path, origin);
   if (globalThis.Bun) {
     return fetch(target, { method: "POST", proxy: gateway.href, signal,
@@ -101,6 +112,7 @@ if (serving) {
   const chunks = response[Symbol.asyncIterator]();
   assert.equal(Buffer.from((await chunks.next()).value).toString(), "data: first\n\n");
   assert.equal(await (await fetch(tools)).text(), "direct");
+  assert.ok(finish);
   finish();
   assert.equal(Buffer.from((await chunks.next()).value).toString(), "data: second\n\n");
   assert.equal((await chunks.next()).done, true);

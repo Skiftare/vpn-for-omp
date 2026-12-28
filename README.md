@@ -1,7 +1,7 @@
 # vpn-for-omp
 
 A small extension for stock [oh-my-pi (OMP)](https://github.com/can1357/oh-my-pi).
-Register a dedicated OpenAI-compatible provider alias and route its inference HTTP/SSE requests through a local HTTP forward proxy. No fork, launcher, system VPN routes, global fetch replacement, or bundled VPN client.
+Register a dedicated OpenAI-compatible provider alias and route its inference HTTP/SSE requests through a local HTTP forward proxy. No fork, launcher, system VPN routes, global fetch replacement, or bundled VPN client. Own code and tests are TypeScript; no added runtime dependencies.
 
 ## Architecture
 
@@ -10,7 +10,7 @@ OMP vpn-for-omp/<model> -> extension -> loopback HTTP CONNECT proxy -> authorize
 OMP other providers, tools, browser, operating system -> existing host networking (unchanged)
 ```
 
-The proxy is the VPN sidecar's entry point, not the VPN itself. Use an organization-approved proxy reachable only through an authorized user-space tunnel, with private DNS resolution on that tunnel where necessary. VLESS/Xray or sing-box can expose HTTP/SOCKS listeners without system TUN changes; this extension accepts an HTTP forward-proxy listener, including CONNECT for HTTPS. WireGuard, OpenVPN and enterprise VPN clients do not magically become HTTP proxies: a compatible user-space network adapter or approved proxy is needed. This release does not provision, start, stop, reconfigure or authenticate any VPN, and cannot prove that the configured proxy actually routes through a VPN.
+The proxy is the VPN sidecar's entry point, not the VPN itself. Use an organization-approved proxy reachable only through an authorized user-space tunnel, with private DNS resolution on that tunnel where necessary. VLESS/Xray or sing-box can expose HTTP/SOCKS listeners without system TUN changes; this extension accepts an HTTP forward-proxy listener, including CONNECT for HTTPS. WireGuard, OpenVPN and enterprise VPN clients do not magically become HTTP proxies: a compatible user-space network adapter or approved proxy is needed. External-proxy mode does not start or configure a VPN. Optional managed mode below starts only a trusted, already installed sing-box user-space process with one explicitly selected outbound. Neither mode can prove that a corporate tunnel is reachable or authorized.
 
 ## Use
 
@@ -34,7 +34,35 @@ omp --trusted-extension /absolute/path/vpn-for-omp/index.ts \
 - Base URL must be HTTPS, including the API base path if needed; HTTP loopback is accepted for synthetic tests. The proxy must be a running loopback HTTP listener with an explicit non-default port. URL userinfo, query and fragment are rejected.
 - The extension registers one `vpn-for-omp` provider/model with `openai-completions`, text input and no reasoning mode. Give its real positive context-window and output limits; OMP's estimated token costs are zero/unspecified here, not a statement that your service is free.
 - The credential is referenced through OMP's native API-key environment resolver, `OMP_VPN_API_KEY`; no credential is embedded in the code, URL, CLI arguments, status or logs. Environment values may be inherited by tools; use an authorized key and avoid untrusted tools/extension code.
-- `/vpn-status` and the session status report the configured route, **not** proxy health. Verify that the extension loaded and that the selected model is the dedicated alias before entering sensitive information. Stop or disconnect your separately managed sidecar using its own controls.
+- `/vpn-status` and the session status report the configured route, **not** proxy health. Verify that the extension loaded and that the selected model is the dedicated alias before entering sensitive information. Stop or disconnect your separately managed sidecar using its own controls, or use the commands below for opt-in managed mode.
+
+## Optional managed sing-box and local subscriptions
+
+Keep the same model/alias settings above. Install a trusted sing-box binary yourself and save an authorized subscription to a local file (plain newline-separated links or a base64-encoded list). Specify the absolute local file, absolute binary and explicit 1-based position of the desired non-empty line. Do not fetch or paste a secret into a chat, a CLI argument or a Git repository.
+
+```sh
+export OMP_VPN_SING_BOX=/absolute/path/sing-box
+export OMP_VPN_SUBSCRIPTION_FILE=/absolute/private/subscription.txt
+export OMP_VPN_SUBSCRIPTION_INDEX=1
+# OMP_VPN_PROXY stays http://127.0.0.1:<chosen-unused-port>
+# Launch stock OMP with its alias as above, then:
+# /vpn-start
+# /vpn-status
+# /vpn-stop
+```
+
+All three managed settings are required together. Without them, the existing external-proxy mode is unchanged. Managed inference refuses to start until the child is ready. The extension generates a strict configuration with a single literal IPv4 loopback HTTP inbound (127.0.0.1 only), a fresh random proxy password on each start and a single selected VPN outbound (no direct fallback, no TUN/system proxy/routing changes). It supplies the proxy password only in the backend config via stdin and Bun’s per-request proxy authentication header, not in URL, model headers, arguments, environment variables, status or logs. Other local clients do not receive this random credential. It supplies the config to official sing-box through `check -c stdin` and `run -c stdin`, silences backend output, never passes the OMP API key to the child, and stops only the child it owns. It does not auto-download, auto-start, refresh a remote subscription URL, select a different node, request elevation, or install a service.
+
+The readiness check verifies the owned child is alive and its chosen loopback port rejects an unauthenticated CONNECT with HTTP 407. The random local proxy credential prevents unrelated clients from accidentally using the tunnel. This is **not** an authenticated egress or process-identity proof against malicious local software, which can still simulate a listener; trust the local machine and binary. Use a trusted local machine, an unused port, a genuine installed sing-box binary, and verify the actual authorized tunnel before submitting sensitive prompts. The subscription file contains secrets; keep its permissions private. The reader rejects symbolic links and non-regular or oversized files and bounds reads even if the file grows. Abnormal process termination can bypass normal session cleanup.
+
+### Supported and planned formats
+
+- Local plain/base64 URI lists: VLESS with TLS or Reality, VMess v2 base64 JSON using AEAD and TLS, and `hysteria2://` / `hy2://` authenticated TLS (including salamander). TCP, WebSocket and gRPC are supported where represented by the checked subset; unsupported transport/security options, duplicate parameters, insecure TLS, certificate pin options not yet implemented, and unknown nonempty fields are rejected, not silently weakened. Old Hysteria v1 and uncommon sharing extensions are not yet imported.
+- URL subscriptions: download the authorized subscription separately for now; automatic URL refresh is not implemented. No URL inside an imported list is followed.
+- Amnezia: [Amnezia app formats](https://docs.amnezia.org/documentation/supported-configuration-formats/) such as `vpn://` / `.vpn` are not just VLESS links; exported compatible VLESS links may work with the above subset. AmneziaWG is distinct from standard WireGuard, and its own client typically uses a TUN interface. An approved external loopback HTTP proxy works today; dedicated isolated AWG backend/importer is not yet implemented.
+- OpenVPN: sing-box 1.14+ has an [OpenVPN client endpoint](https://sing-box.sagernet.org/en/docs/configuration/endpoint/openvpn-client/) with an internal network stack (`system:false`) and [VPN DNS](https://sing-box.sagernet.org/en/docs/configuration/dns/server/openvpn/). This is a prospective same-backend implementation, not supported by this importer yet. An OpenVPN namespace-based fallback would be Linux-specific and require explicit administrator approval; ordinary route-nopull is not a complete isolation boundary. Do not use global tunneling as a workaround.
+
+Only the VPN server's bootstrap hostname may be resolved through host DNS; the destination hostname is passed through the CONNECT/proxy path. Corporate private DNS/routing must be configured by the authorized VPN operator.
 
 ## Scope and guardrails
 
@@ -50,11 +78,11 @@ omp --trusted-extension /absolute/path/vpn-for-omp/index.ts \
 No remote model, VPN connection or actual credentials.
 
 ```sh
-node test/proof.mjs
-bun test/proof.mjs
+bun run test
+node test/proof.ts
 ```
 
-Run the Bun proof in a process without ambient proxy environment variables. Node uses the explicit HTTP-proxy fixture; Bun uses its real per-request fetch proxy. They test SSE streaming, an independent direct request, abort propagation and proxy failure.
+The standalone proof respawns only its own test process without ambient proxy environment variables, so production environment and system settings are unchanged. Node uses the explicit HTTP-proxy fixture; Bun uses its real per-request fetch proxy. They test SSE streaming, an independent direct request, abort propagation and proxy failure.
 
 Integration test with one isolated official source installation (not a second harness):
 
@@ -64,18 +92,28 @@ npm install --prefix "$work" --ignore-scripts --no-audit --no-fund --save-exact 
 cp -R /absolute/path/vpn-for-omp "$work/plugin"
 export OMP_TEST_BUN="$(command -v bun)"
 export OMP_TEST_CLI="$work/node_modules/@oh-my-pi/pi-coding-agent/src/cli.ts"
-node "$work/plugin/test/integration.mjs"
-node "$work/plugin/test/https-alias.mjs"
-node "$work/plugin/test/private-hostname.mjs"
+# Optional: verified, installed sing-box 1.14.11 executable
+# export OMP_TEST_SING_BOX=/absolute/path/sing-box
+cd "$work/plugin"
+bun run test
+bun run test:integration
+# Alternatively, Node 24 native TypeScript supports each integration script:
+node test/integration.ts
+node test/https-alias.ts
+node test/private-hostname.ts
 ```
 
 The tests launch the actual OMP CLI with an empty temporary HOME/project and an explicit trusted extension, selecting a dummy loopback-only model. Auxiliary networking is restricted with --offline, no real provider keys are present, and ordinary HTTP proxies point at a closed loopback port. TLS test generates a local CA and server certificate with OpenSSL; that CA is trusted only in the test child process. TLS verification stays enabled. No generated keys are included in this repository.
 
-Verified on Node 24.24.0, Bun 1.5.0 and actual OMP 19.8.15:
+Verified with Node 24.24.0 native TS stripping, Bun 1.5.0, actual OMP 19.8.15 and official sing-box 1.14.11 (release hash verified):
 - Node and Bun: SSE streaming + direct independent request, abort, and proxy outage (3/3 each).
-- Stock OMP CLI: exactly one proxied model POST; both NO_PROXY guards; proxy outage; another available provider remains direct while the alias extension is loaded; missing extension alias cannot select alternate; missing key reference produces no model request (7/7).
+- Stock OMP CLI: exactly one proxied model POST; both NO_PROXY guards; proxy outage; another available provider remains direct while the alias extension is loaded; missing extension alias cannot select alternate; missing key reference produces no model request; configured managed alias refuses inference before explicit start; managed mode rejects alternate textual loopback addresses (9/9 with OMP_TEST_SING_BOX).
 - Stock OMP CLI: HTTPS/SSE over CONNECT with local CA, rejected without CA and no model POST, missing exact alias with available alternate cannot fall back (3/3).
+
+Managed tests (5 passed, 1 explicit real-listener skip): local plaintext/base64 selection, rejected insecure/unsupported and non-scalar VMess inputs, bound regular-file reads; real sing-box accepts four synthetic VLESS TLS / Reality, VMess TLS WebSocket and Hysteria2 configs through stdin; a labelled synthetic stand-in process verifies stdin, absence of the OMP API key, readiness, occupied-port refusal, child cleanup and rotated random authentication. Fresh real Bun processes correctly pass the Basic auth only to local HTTPS CONNECT, while missing/wrong auth receive 407 at the proxy and cannot reach the local CA-verified origin. The origin does not receive Proxy-Authorization. Actual sing-box `run` reached a cloud permission error ("create netlink socket: operation not permitted"), so real listener lifecycle is an explicit opt-in test (`OMP_TEST_SING_BOX_RUN=1`) and was not passed here. The exact commands `bun run test` and `bun run test:integration` passed (with the stated real-listener skip). No actual VPN handshake was attempted.
 
 HTTPS/CONNECT and alias behavior are tested with synthetic loopback only. A synthetic private hostname, `corp-lab.invalid`, is forwarded by CONNECT and mapped locally by the proxy; TLS SNI/SAN is validated. Direct model POST was absent, but syscall-level DNS audit was blocked by the environment. Actual corporate tunnel and private DNS remain untested.
 
 References: [provider extension API](https://github.com/can1357/oh-my-pi/blob/022f05f52cfd3a3806e356b32be47909061ff249/packages/coding-agent/src/extensibility/extensions/types.ts#L2601-L2620), [provider dispatch](https://github.com/can1357/oh-my-pi/blob/022f05f52cfd3a3806e356b32be47909061ff249/packages/ai/src/stream.ts#L595-L614), [explicit model resolution](https://github.com/can1357/oh-my-pi/blob/022f05f52cfd3a3806e356b32be47909061ff249/packages/coding-agent/src/sdk.ts#L4160-L4190), [connection warmup](https://github.com/can1357/oh-my-pi/blob/022f05f52cfd3a3806e356b32be47909061ff249/packages/ai/src/providers/connection-prewarm.ts#L16-L43). The stock OMP upstream is MIT licensed; no upstream implementation is vendored here.
+
+Primary protocol schemas: [VLESS](https://sing-box.sagernet.org/en/docs/configuration/outbound/vless/), [VMess](https://sing-box.sagernet.org/en/docs/configuration/outbound/vmess/), [Hysteria2](https://sing-box.sagernet.org/en/docs/configuration/outbound/hysteria2/), [Hysteria URI](https://v2.hysteria.network/docs/developers/URI-Scheme/), [VMess share link](https://github.com/2dust/v2rayN/wiki/Description-of-VMess-share-link), [sing-box stdin config source](https://github.com/SagerNet/sing-box/blob/v1.14.11/cmd/sing-box/cmd_run.go).

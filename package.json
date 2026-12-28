@@ -1,0 +1,8 @@
+{
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "bun test test/managed.test.ts && bun test/proof.ts",
+    "test:integration": "bun test/integration.ts && bun test/https-alias.ts && bun test/private-hostname.ts"
+  }
+}
