@@ -1,0 +1,59 @@
+name: One-off Windows OMP proof
+
+on:
+  push:
+    branches: [ci/windows-vpn-proof]
+
+permissions:
+  contents: read
+
+jobs:
+  windows-loopback:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Pinned Windows runtime and loopback-only tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $work = Join-Path $env:RUNNER_TEMP 'vpn-for-omp-windows-proof'
+          $plugin = Join-Path $work 'plugin'
+          New-Item -ItemType Directory -Force -Path $plugin | Out-Null
+          & npm.cmd install --prefix $work --ignore-scripts --no-audit --no-fund --save-exact --registry=https://registry.npmjs.org '@oven/bun-windows-x64@1.5.0' '@oh-my-pi/pi-coding-agent@19.8.15'
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned test dependency installation failed' }
+          $lock = Get-Content -Raw (Join-Path $work 'package-lock.json') | ConvertFrom-Json -AsHashtable
+          if ($lock.packages['node_modules/@oven/bun-windows-x64'].integrity -ne 'sha512-9iCXtcNoh0fpbjttB6ee1m2nAJ2RNQSWbL4gW9DYW5NQfn61Twx/y3E3Ht5vlyD5eN3DKd5DaNJjkhy/IZ3+Fg==') { throw 'Unexpected Windows Bun package integrity' }
+          if ($lock.packages['node_modules/@oh-my-pi/pi-coding-agent'].integrity -ne 'sha512-qTK/743j6BA03k97+2vlnYQ5jthXfJM168PjtmHECJEvG2nNYbfPyinRQYHZIasbsy/0WKsWjtytJDIDOufnLA==') { throw 'Unexpected OMP package integrity' }
+          $buns = @(Get-ChildItem (Join-Path $work 'node_modules/@oven/bun-windows-x64') -Recurse -File -Filter 'bun.exe')
+          if ($buns.Count -ne 1) { throw 'Unable to identify exact pinned Bun executable' }
+          $bun = $buns[0].FullName
+          $env:OMP_TEST_BUN = $bun
+          $env:OMP_TEST_CLI = Join-Path $work 'node_modules/@oh-my-pi/pi-coding-agent/src/cli.ts'
+          if (!(Test-Path -LiteralPath $env:OMP_TEST_CLI -PathType Leaf)) { throw 'Pinned OMP source CLI missing' }
+          if ((& $bun --version) -ne '1.5.0' -or $LASTEXITCODE -ne 0) { throw 'Unexpected Bun version' }
+          # Official release, checked before extraction/execution. No VPN run or install.
+          $archive = Join-Path $work 'sing-box-1.14.11-windows-amd64.zip'
+          Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/SagerNet/sing-box/releases/download/v1.14.11/sing-box-1.14.11-windows-amd64.zip' -OutFile $archive -TimeoutSec 120
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLowerInvariant() -ne '8cccfc8e6c8f1fe5c52095f62140b86c0b507a94b94010db4281b7dec7c27405') { throw 'Unexpected sing-box archive hash' }
+          $expanded = Join-Path $work 'singbox'
+          Expand-Archive -LiteralPath $archive -DestinationPath $expanded
+          $boxes = @(Get-ChildItem $expanded -Recurse -File -Filter 'sing-box.exe')
+          if ($boxes.Count -ne 1) { throw 'Unable to identify exact test backend executable' }
+          $env:OMP_TEST_SING_BOX = $boxes[0].FullName
+          Remove-Item Env:OMP_TEST_SING_BOX_RUN -ErrorAction SilentlyContinue
+          $openssl = Get-Command openssl.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1
+          $env:OMP_TEST_OPENSSL = $openssl.Source
+          $env:PATH = (Split-Path -Parent $bun) + ';' + (Split-Path -Parent $openssl.Source) + ';' + $env:PATH
+          Copy-Item -Path './*.ts', './package.json' -Destination $plugin
+          Copy-Item -Recurse -Path './test' -Destination $plugin
+          Set-Location $plugin
+          # Parser and configuration-check only: no VPN/TUN/route or services started.
+          & $bun test test/managed.test.ts test/openvpn.test.ts
+          if ($LASTEXITCODE -ne 0) { throw 'Windows profile/config checks failed' }
+          # Real stock OMP, dummy credentials, local TLS CA restricted to child.
+          # No system trust-store/proxy/firewall/route modifications.
+          & $bun test/https-alias.ts
+          if ($LASTEXITCODE -ne 0) { throw 'Windows actual OMP HTTPS/CONNECT proof failed' }
