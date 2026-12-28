@@ -137,6 +137,27 @@ try {
     assert.doesNotMatch(output, /direct fixture request rejected: POST/);
     console.log("PASS: URL-configured alias waits for explicit start, and two sources are rejected");
 
+    const ovpnFile=join(root,"profile.ovpn");
+    await writeFile(ovpnFile,"synthetic-not-read-before-start",{mode:0o600});
+    const openVpn = await run({
+      OMP_VPN_OPENVPN_FILE: ovpnFile, OMP_VPN_SING_BOX: process.env.OMP_TEST_SING_BOX,
+    });
+    assert.notEqual(openVpn.code,0);
+    assert.match(openVpn.stdout+openVpn.stderr,/managed proxy is not ready/);
+    const openVpnIndex = await run({
+      OMP_VPN_OPENVPN_FILE: ovpnFile, OMP_VPN_SING_BOX: process.env.OMP_TEST_SING_BOX,
+      OMP_VPN_SUBSCRIPTION_INDEX: "1",
+    });
+    assert.notEqual(openVpnIndex.code,0);
+    const openVpnConflict = await run({
+      OMP_VPN_OPENVPN_FILE: ovpnFile, OMP_VPN_SING_BOX: process.env.OMP_TEST_SING_BOX,
+      OMP_VPN_SUBSCRIPTION_URL_FILE:urlFile,
+    });
+    assert.notEqual(openVpnConflict.code,0);
+    assert.equal((output.match(/synthetic model request:/g) || []).length, 1);
+    assert.doesNotMatch(output, /direct fixture request rejected: POST/);
+    console.log("PASS: OpenVPN mode waits for explicit start, rejects subscription index and conflicting source");
+
   }
 } finally {
   child.kill("SIGTERM");

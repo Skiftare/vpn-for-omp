@@ -32,7 +32,7 @@ jobs:
           curl --fail --silent --show-error --location --max-time 90 --retry 2             https://github.com/SagerNet/sing-box/releases/download/v1.14.11/sing-box-1.14.11-linux-amd64.tar.gz -o "$archive"
           echo "4ee312005becc6cdb9315508f42238d2908eac62cde895d2000aa278ec7feeec  $archive" | sha256sum --check
           tar -xzf "$archive" -C "$work" sing-box-1.14.11-linux-amd64/sing-box
-          cp index.ts managed.ts subscription.ts package.json "$work/plugin/"
+          cp ./*.ts package.json "$work/plugin/"
           cp -R test "$work/plugin/"
           export OMP_TEST_BUN="$work/node_modules/@oven/bun-linux-x64/bin/bun"
           export OMP_TEST_CLI="$work/node_modules/@oh-my-pi/pi-coding-agent/src/cli.ts"

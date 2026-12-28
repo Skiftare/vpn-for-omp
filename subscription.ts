@@ -136,19 +136,23 @@ function fromLink(raw: string): Record<string, unknown> {
   return fail();
 }
 
+export function managedProxyInbound(listenPort: number, auth: ProxyAuth) {
+  if (!auth?.username || !auth.password || /[:\x00-\x1f]/.test(auth.username) ||
+      /[\x00-\x1f]/.test(auth.password)) fail();
+  return { type: "http", tag: "llm-in", listen: "127.0.0.1", listen_port: port(listenPort),
+    users: [{ username: auth.username, password: auth.password }], set_system_proxy: false };
+}
+
 export function subscriptionConfig(text: string, index: number, listenPort: number, auth: ProxyAuth) {
   try {
-    if (Buffer.byteLength(text) > LIMIT || !Number.isSafeInteger(index) || index < 1 ||
-        !auth?.username || !auth.password || /[:\x00-\x1f]/.test(auth.username) ||
-        /[\x00-\x1f]/.test(auth.password)) fail();
+    if (Buffer.byteLength(text) > LIMIT || !Number.isSafeInteger(index) || index < 1) fail();
     const plain = /^[a-z][a-z0-9+.-]*:\/\//i.test(text.trim()) ? text : base64Text(text);
     const lines = plain.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
     const outbound = fromLink(lines[index - 1] || "");
     return {
       log: { disabled: true },
       dns: { servers: [{ type: "local", tag: "bootstrap" }] },
-      inbounds: [{ type: "http", tag: "llm-in", listen: "127.0.0.1", listen_port: port(listenPort),
-        users: [{ username: auth.username, password: auth.password }], set_system_proxy: false }],
+      inbounds: [managedProxyInbound(listenPort, auth)],
       outbounds: [{ ...outbound, tag: "vpn", network: "tcp", domain_resolver: "bootstrap" }],
       route: { final: "vpn" },
     };
@@ -184,6 +188,10 @@ async function readLocalText(path: string, limit: number, privateOnly = false) {
 
 export function readSubscription(path: string) {
   return readLocalText(path, LIMIT);
+}
+
+export function readPrivateProfile(path: string) {
+  return readLocalText(path, LIMIT, true);
 }
 
 // Fetch only the URL explicitly supplied in a private local file. This is a
