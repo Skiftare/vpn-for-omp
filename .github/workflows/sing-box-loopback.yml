@@ -50,7 +50,7 @@ jobs:
             exec /usr/bin/setpriv --reuid "$2" --regid "$3" --clear-groups \
               --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-privs \
               /usr/bin/env -i PATH="$(dirname "$5"):/usr/bin:/bin:/usr/sbin:/sbin" \
-              OMP_TEST_BUN="$5" OMP_TEST_CLI="$6" \
+              OMP_TEST_VARIANTS=1 OMP_TEST_BUN="$5" OMP_TEST_CLI="$6" \
               OMP_TEST_SING_BOX="$4/sing-box-1.14.11-linux-amd64/sing-box" \
               "$5" "$4/plugin/test/sing-box-loopback.ts"
           ' -- "$(readlink /proc/self/ns/net)" "$(id -u)" "$(id -g)" "$work" "$bun" "$cli"
