@@ -4,7 +4,7 @@ import https from "node:https";
 import net from "node:net";
 import { once } from "node:events";
 import { spawn, execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, writeFile, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, writeFile, readFile, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -20,7 +20,10 @@ openssl(["req","-x509","-newkey","rsa:2048","-nodes","-days","1","-subj","/CN=vo
 openssl(["req","-new","-newkey","rsa:2048","-nodes","-subj","/CN=127.0.0.1","-keyout","server.key","-out","server.csr"]);
 await writeFile(join(root,"server.ext"),"subjectAltName=IP:127.0.0.1\nbasicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\n");
 openssl(["x509","-req","-in","server.csr","-CA","ca.pem","-CAkey","ca.key","-CAcreateserial","-days","1","-out","server.pem","-extfile","server.ext"]);
-let model = 0, direct = 0, connects = 0, tlsRejected = 0;
+let model = 0, direct = 0, connects = 0, tlsRejected = 0, denied = 0;
+let requireAuth = false;
+const syntheticUser = "external-test-user", syntheticPass = "external-test-password";
+const expectedAuth = "Basic " + Buffer.from(syntheticUser + ":" + syntheticPass).toString("base64");
 const proxied = new Set<number>(), sockets = new Set<net.Socket>();
 const origin = https.createServer({
   key:await readFile(join(root,"server.key")),
@@ -31,6 +34,7 @@ const origin = https.createServer({
   }
   model++;
   assert.equal(req.headers.authorization, "Bearer synthetic-only");
+  assert.equal(req.headers["proxy-authorization"], undefined);
   req.resume();
   res.writeHead(200, {"content-type":"text/event-stream"});
   const frame=(delta: Record<string, string>, finish_reason: string | null)=>"data: "+JSON.stringify({
@@ -46,7 +50,11 @@ const port=origin.address().port;
 const proxy=http.createServer((_req,res)=>res.writeHead(403).end());
 proxy.on("connect",(req,socket,head)=>{
   if(req.url!=="127.0.0.1:"+port) { socket.end("HTTP/1.1 403 Forbidden\r\n\r\n"); return; }
-  connects++; sockets.add(socket);
+  connects++;
+  if (requireAuth && req.headers["proxy-authorization"] !== expectedAuth) {
+    denied++; socket.end("HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"test\"\r\n\r\n"); return;
+  }
+  sockets.add(socket);
   const upstream=net.connect(port,"127.0.0.1");
   sockets.add(upstream);
   upstream.once("connect",()=>{
@@ -62,7 +70,7 @@ proxy.on("connect",(req,socket,head)=>{
 });
 proxy.listen(0,"127.0.0.1"); await once(proxy,"listening");
 const filename = (name: string) => fileURLToPath(new URL(name,import.meta.url));
-async function run({extension="../index.ts",ca=true}={}) {
+async function run({extension="../index.ts",ca=true,extra={}}: {extension?:string,ca?:boolean,extra?:Record<string,string>}={}) {
   const result=spawn(bun,[cli,"--cwd",cwd,"--untrusted-project","--offline",
     "--no-extensions","--trusted-extension",filename(extension),
     "--model","vpn-for-omp/synthetic","--smol","vpn-for-omp/synthetic",
@@ -76,7 +84,7 @@ async function run({extension="../index.ts",ca=true}={}) {
         OMP_VPN_PROXY:"http://127.0.0.1:"+proxy.address().port,
         HTTP_PROXY:"http://127.0.0.1:1",HTTPS_PROXY:"http://127.0.0.1:1",
         ALL_PROXY:"http://127.0.0.1:1",
-        ...(ca?{NODE_EXTRA_CA_CERTS:join(root,"ca.pem")}:{})
+        ...(ca?{NODE_EXTRA_CA_CERTS:join(root,"ca.pem")}:{ }), ...extra
       },
     });
   let stdout="",stderr="";
@@ -103,6 +111,46 @@ try {
   assert.match(missing.stdout+missing.stderr,/not found|No model|Unknown model/i);
   assert.equal(model,1); assert.equal(direct,0); assert.equal(connects,before);
   console.log("PASS missing exact provider alias does not fall back to another available synthetic provider");
+  requireAuth = true;
+  const authFile = join(root, "proxy-auth.json"), wrongFile = join(root, "wrong-auth.json");
+  const authJson = JSON.stringify({ username: syntheticUser, password: syntheticPass });
+  await writeFile(authFile, authJson, { mode: 0o600 });
+  await writeFile(wrongFile, JSON.stringify({ username: syntheticUser, password: "wrong" }), { mode: 0o600 });
+  const correct = await run({extra:{OMP_VPN_PROXY_AUTH_FILE:authFile}});
+  assert.equal(correct.code,0,correct.stdout+correct.stderr);
+  assert.match(correct.stdout,/TLS local proof\./);
+  assert.equal(model,2); assert.equal(direct,0); assert.equal(denied,0);
+  console.log("PASS OMP external private Basic auth only reaches CONNECT; TLS origin sees no proxy header");
+  for (const extra of [{}, {OMP_VPN_PROXY_AUTH_FILE:wrongFile}]) {
+    const blocked=await run({extra});
+    assert.notEqual(blocked.code,0); assert.equal(model,2); assert.equal(direct,0);
+    assert.ok(!(blocked.stdout+blocked.stderr).includes(syntheticPass));
+  }
+  assert.ok(denied>=2);
+  console.log("PASS missing/wrong external proxy credentials rejected before origin");
+  const invalidFile = join(root,"invalid.json");
+  await writeFile(invalidFile, JSON.stringify({ username: syntheticUser, password: syntheticPass, unexpected: true }), {mode:0o600});
+  const sharedFile = join(root,"shared.json");
+  await writeFile(sharedFile, authJson, {mode:0o644});
+  const symlinkFile = join(root,"symlink.json");
+  await symlink(authFile, symlinkFile);
+  const unchanged = connects;
+  for (const extra of [
+    {OMP_VPN_PROXY_AUTH_FILE:join(root,"missing.json")},
+    {OMP_VPN_PROXY_AUTH_FILE:invalidFile},
+    {OMP_VPN_PROXY_AUTH_FILE:symlinkFile},
+    ...(process.platform !== "win32" ? [{OMP_VPN_PROXY_AUTH_FILE:sharedFile}] : []),
+    {OMP_VPN_PROXY_AUTH_FILE:authFile, BUN_CONFIG_VERBOSE_FETCH:"1"},
+    {OMP_VPN_PROXY_AUTH_FILE:authFile, NODE_TLS_REJECT_UNAUTHORIZED:"0"},
+    {OMP_VPN_PROXY_AUTH_FILE:authFile, OMP_VPN_SUBSCRIPTION_FILE:authFile,
+      OMP_VPN_SUBSCRIPTION_INDEX:"1", OMP_VPN_SING_BOX:join(root,"sing-box")},
+  ]) {
+    const blocked = await run({extra});
+    assert.notEqual(blocked.code,0); assert.equal(model,2); assert.equal(direct,0);
+    assert.ok(!(blocked.stdout+blocked.stderr).includes(syntheticPass));
+  }
+  assert.equal(connects, unchanged);
+  console.log("PASS invalid/missing/private file guards, verbose/TLS guards and conflicting managed source block before CONNECT");
 } finally {
   for(const socket of sockets)socket.destroy();
   proxy.closeAllConnections();origin.closeAllConnections();

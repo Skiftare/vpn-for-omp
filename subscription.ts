@@ -194,6 +194,18 @@ export function readPrivateProfile(path: string) {
   return readLocalText(path, LIMIT, true);
 }
 
+// A separately managed, trusted local HTTP proxy can require Basic auth.
+export async function readProxyAuth(path: string): Promise<ProxyAuth> {
+  try {
+    const value = JSON.parse(await readLocalText(path, 8192, true));
+    if (!value || Array.isArray(value) || typeof value !== "object" ||
+        Object.keys(value).length !== 2 || typeof value.username !== "string" ||
+        typeof value.password !== "string" || value.username.includes(":") ||
+        !/^[!-~]{1,256}$/.test(value.username) || !/^[!-~]{1,256}$/.test(value.password)) fail();
+    return { username: value.username, password: value.password };
+  } catch { throw new Error("vpn-for-omp: external proxy credential file unavailable or invalid"); }
+}
+
 // Fetch only the URL explicitly supplied in a private local file. This is a
 // separate bootstrap request on the existing host network, not model traffic.
 export async function fetchSubscription(path: string, stop?: AbortSignal, timeoutMs = 10_000) {

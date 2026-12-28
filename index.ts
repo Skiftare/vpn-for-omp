@@ -2,6 +2,8 @@ import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { ManagedTunnel } from "./managed";
+import { readProxyAuth } from "./subscription";
+import { isAbsolute } from "node:path";
 
 const provider = "vpn-for-omp";
 
@@ -51,14 +53,21 @@ export default function vpnForOmp(pi: ExtensionAPI) {
   if (managed && !/^http:\/\/127\.0\.0\.1:\d+\/?$/.test(rawProxy || "")) {
     throw new Error("vpn-for-omp: managed proxy requires literal 127.0.0.1 and port");
   }
+  const authFile = process.env.OMP_VPN_PROXY_AUTH_FILE;
+  if (authFile && (managed || !isAbsolute(authFile))) {
+    throw new Error("vpn-for-omp: proxy auth file requires external mode and absolute path");
+  }
   const base = endpoint(process.env.OMP_VPN_BASE_URL);
+  if (authFile && base.protocol !== "https:") {
+    throw new Error("vpn-for-omp: external authenticated proxy requires HTTPS origin");
+  }
   const modelId = process.env.OMP_VPN_MODEL;
   if (!modelId || /\s/.test(modelId)) throw new Error("vpn-for-omp: OMP_VPN_MODEL is required");
   if (!process.env.OMP_VPN_API_KEY?.trim()) throw new Error("vpn-for-omp: OMP_VPN_API_KEY is required");
   const contextWindow = positiveInteger("OMP_VPN_CONTEXT_WINDOW");
   const maxTokens = positiveInteger("OMP_VPN_MAX_TOKENS");
   if (maxTokens > contextWindow) throw new Error("vpn-for-omp: maxTokens exceeds contextWindow");
-  const status = () => `Proxy: ${provider}/${modelId} (${managed ? "managed " + managed.status : "external configured"} via ${proxy})`;
+  const status = () => `Proxy: ${provider}/${modelId} (${managed ? "managed " + managed.status : authFile ? "external authenticated configured" : "external configured"} via ${proxy})`;
 
   pi.registerProvider(provider, {
     baseUrl: base.href.replace(/\/$/, ""),
@@ -79,18 +88,31 @@ export default function vpnForOmp(pi: ExtensionAPI) {
       const originalFetch = options.fetch ?? globalThis.fetch;
       return streamOpenAICompletions(model as Model<"openai-completions">, context, {
         ...options,
-        fetch: (input, init) => {
+        fetch: async (input, init) => {
           assertProxyAllowed();
           const managedProxy = managed?.proxyOption();
-          if (managed && init && "unix" in init && init.unix) {
+          if ((managed || authFile) && init && "unix" in init && init.unix) {
             throw new Error("vpn-for-omp: Unix socket bypass is not allowed");
           }
           const url = new URL(input instanceof Request ? input.url : input);
           if (url.origin !== base.origin || url.username || url.password) {
             throw new Error("vpn-for-omp: request origin not allowed");
           }
+          let externalProxy;
+          if (authFile) {
+            if (process.env.NODE_TLS_REJECT_UNAUTHORIZED === "0" ||
+                (process.env.BUN_CONFIG_VERBOSE_FETCH && process.env.BUN_CONFIG_VERBOSE_FETCH !== "0")) {
+              throw new Error("vpn-for-omp: insecure TLS or verbose fetch is not allowed with proxy credentials");
+            }
+            const auth = await readProxyAuth(authFile);
+            assertProxyAllowed();
+            externalProxy = {
+              url: proxy, respectNoProxy: false,
+              headers: { "Proxy-Authorization": "Basic " + Buffer.from(auth.username + ":" + auth.password).toString("base64") },
+            };
+          }
           return originalFetch(input, {
-            ...init, redirect: "error", proxy: managedProxy ?? proxy,
+            ...init, redirect: "error", proxy: managedProxy ?? externalProxy ?? proxy,
           } as RequestInit & { proxy: string | ReturnType<ManagedTunnel["proxyOption"]> });
         },
       });
