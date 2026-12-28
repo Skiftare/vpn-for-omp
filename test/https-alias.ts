@@ -4,9 +4,9 @@ import https from "node:https";
 import net from "node:net";
 import { once } from "node:events";
 import { spawn, execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, writeFile, readFile, rm, symlink } from "node:fs/promises";
+import { mkdir, mkdtemp, writeFile, readFile, rm, symlink, copyFile, realpath, lstat } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, parse } from "node:path";
+import { join, parse, relative, isAbsolute, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const bun = process.env.OMP_TEST_BUN;
@@ -16,6 +16,7 @@ assert.ok(bun && cli);
 // namespace. This makes unauthorized direct access to our synthetic model
 // possible, but prevents any external network traffic even on regression.
 const directLab = process.env.OMP_TEST_DIRECT_LOOPBACK === "1";
+const nativeInstall = process.env.OMP_TEST_NATIVE_INSTALL === "1";
 if (directLab) {
   assert.equal(process.platform, "linux"); assert.notEqual(process.getuid!(), 0);
   const status = await readFile("/proc/self/status", "utf8");
@@ -104,9 +105,9 @@ proxy.on("connect",(req,socket,head)=>{
 });
 proxy.listen(0,"127.0.0.1"); await once(proxy,"listening");
 const filename = (name: string) => fileURLToPath(new URL(name,import.meta.url));
-async function run({extension="../index.ts",ca=true,extra={}}: {extension?:string,ca?:boolean,extra?:Record<string,string>}={}) {
+async function run({extension="../index.ts",ca=true,extra={},installed=false}: {extension?:string,ca?:boolean,extra?:Record<string,string>,installed?:boolean}={}) {
   const result=spawn(bun,[cli,"--cwd",cwd,"--untrusted-project","--offline",
-    "--no-extensions","--trusted-extension",filename(extension),
+    ...(installed ? [] : ["--no-extensions","--trusted-extension",filename(extension)]),
     "--model","vpn-for-omp/synthetic","--smol","vpn-for-omp/synthetic",
     "--slow","vpn-for-omp/synthetic","--plan","vpn-for-omp/synthetic",
     "--no-session","--max-time","8s","--print","Local test."],{
@@ -127,6 +128,56 @@ async function run({extension="../index.ts",ca=true,extra={}}: {extension?:strin
   return {code,stdout,stderr};
 }
 try {
+  if (nativeInstall) {
+    // OMP's ordinary user-level install creates a junction on Windows. The
+    // checkout is deliberately independent of the installed OMP node_modules.
+    const checkout=join(root,"checkout");
+    await mkdir(checkout);
+    for(const name of ["package.json","index.ts","managed.ts","subscription.ts","openvpn.ts","awg.ts"]) {
+      await copyFile(filename("../"+name),join(checkout,name));
+    }
+    const installEnv={...childEnv,HTTP_PROXY:"http://127.0.0.1:1",HTTPS_PROXY:"http://127.0.0.1:1",ALL_PROXY:"http://127.0.0.1:1"};
+    const plugin=(...args:string[])=>execFileSync(bun,[cli,"plugin",...args],{cwd,env:installEnv,encoding:"utf8",timeout:40000});
+    const result=JSON.parse(plugin("install",checkout,"--json"));
+    assert.equal(result.name,"vpn-for-omp");
+    assert.equal(result.enabled,true);
+    assert.deepEqual(result.manifest.extensions,["./index.ts"]);
+    const list=()=>JSON.parse(plugin("list","--json")).npm as Array<{name:string,enabled:boolean,path:string}>;
+    const installed=list().find(x=>x.name==="vpn-for-omp");
+    assert.ok(installed?.enabled);
+    const fromHome=relative(home,installed.path);
+    assert.ok(fromHome && fromHome!==".." && !fromHome.startsWith(".."+sep) && !isAbsolute(fromHome),"plugin install escaped temporary HOME");
+    const canonical=(x:string)=>process.platform==="win32"?x.toLowerCase():x;
+    assert.notEqual(canonical(installed.path),canonical(checkout));
+    assert.equal(canonical(await realpath(installed.path)),canonical(await realpath(checkout)));
+    console.log("PASS ordinary plugin install/list resolves a linked checkout inside disposable user profile");
+    requireAuth=true;
+    const authFile=join(root,"installed-auth.json"),wrongFile=join(root,"installed-wrong.json");
+    await writeFile(authFile,JSON.stringify({username:syntheticUser,password:syntheticPass}),{mode:0o600});
+    await writeFile(wrongFile,JSON.stringify({username:syntheticUser,password:"wrong"}),{mode:0o600});
+    const good=await run({installed:true,extra:{OMP_VPN_PROXY_AUTH_FILE:authFile}});
+    assert.equal(good.code,0,good.stdout+good.stderr);assert.match(good.stdout,/TLS local proof\./);
+    assert.equal(model,1);assertNoDirect();assert.ok(connects>0);assert.equal(denied,0);
+    console.log("PASS installed stock OMP uses HTTPS/SSE over authenticated CONNECT without manual extension flags");
+    const wrong=await run({installed:true,extra:{OMP_VPN_PROXY_AUTH_FILE:wrongFile}});
+    assert.notEqual(wrong.code,0);assert.equal(model,1);assertNoDirect();assert.ok(denied>0);
+    assert.ok(!(wrong.stdout+wrong.stderr).includes(syntheticPass));
+    console.log("PASS installed plugin wrong proxy authentication cannot reach origin");
+    const beforeDisable=connects;
+    plugin("disable","vpn-for-omp");
+    assert.equal(list().find(x=>x.name==="vpn-for-omp")?.enabled,false);
+    const disabled=await run({installed:true,extra:{OMP_VPN_PROXY_AUTH_FILE:authFile}});
+    assert.notEqual(disabled.code,0);assert.match(disabled.stdout+disabled.stderr,/not found|No model|Unknown model/i);
+    assert.equal(model,1);assertNoDirect();assert.equal(connects,beforeDisable);
+    plugin("uninstall","vpn-for-omp");
+    assert.ok(!list().some(x=>x.name==="vpn-for-omp"));
+    await assert.rejects(lstat(installed.path),{code:"ENOENT"});
+    assert.equal(JSON.parse(await readFile(join(checkout,"package.json"),"utf8")).name,"vpn-for-omp");
+    const uninstalled=await run({installed:true,extra:{OMP_VPN_PROXY_AUTH_FILE:authFile}});
+    assert.notEqual(uninstalled.code,0);assert.match(uninstalled.stdout+uninstalled.stderr,/not found|No model|Unknown model/i);
+    assert.equal(model,1);assertNoDirect();assert.equal(connects,beforeDisable);
+    console.log("PASS disable/uninstall removes alias/link, preserves source checkout and prevents direct inference");
+  } else {
   const yes=await run();
   assert.equal(yes.code,0,yes.stdout+yes.stderr);
   assert.match(yes.stdout,/TLS local proof\./);
@@ -214,6 +265,7 @@ try {
   assert.equal(model,2); assertNoDirect(); assert.equal(connects,unchanged);
   console.log("PASS stopped local/URL subscription, OpenVPN and AWG aliases do not probe model origin before explicit start");
 
+  }
 } finally {
   for(const socket of sockets)socket.destroy();
   proxy.closeAllConnections();origin.closeAllConnections();
