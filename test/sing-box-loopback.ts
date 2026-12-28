@@ -67,10 +67,10 @@ const trace: Array<{caseId:string,time:string,source?:string,method?:string,path
 let caseId="";
 const ca = join(root,"ca.pem");
 const quote=(s:string)=>"'"+s.replaceAll("'","'\\''")+"'";
-function cert(name:string, sign:"ca"|"wrong") {
+function cert(name:string, sign:"ca"|"wrong", client=false) {
   const openssl=(args:string[])=>execFileSync("/usr/bin/openssl",args,{cwd:root,env,stdio:"ignore"});
-  openssl(["req","-new","-newkey","rsa:2048","-nodes","-subj","/CN=127.0.0.1","-keyout",name+".key","-out",name+".csr"]);
-  openssl(["x509","-req","-in",name+".csr","-CA",sign+".pem","-CAkey",sign+".key","-CAcreateserial","-days","1","-out",name+".pem","-extfile","server.ext"]);
+  openssl(["req","-new","-newkey","rsa:2048","-nodes","-subj",client?"/CN=lab-client":"/CN=127.0.0.1","-keyout",name+".key","-out",name+".csr"]);
+  openssl(["x509","-req","-in",name+".csr","-CA",sign+".pem","-CAkey",sign+".key","-CAcreateserial","-days","1","-out",name+".pem","-extfile",client?"client.ext":"server.ext"]);
 }
 function launch(config:object) {
   const text=JSON.stringify(config);
@@ -89,21 +89,22 @@ function launch(config:object) {
   });
   return {child,connections:()=>routes};
 }
-async function runOmp(profile:string,port:number,proxy:number,model="vpn-for-omp/synthetic",trusted=true) {
+async function runOmp(profile:string,port:number,proxy:number,model="vpn-for-omp/synthetic",trusted=true,openvpn=false) {
   const extension=fileURLToPath(new URL("./managed-sing-box-extension.ts",import.meta.url));
   const child=spawn(bun!,[cli!,"--cwd",cwd,"--untrusted-project","--offline","--no-extensions",
     "--trusted-extension",extension,"--model",model,"--smol",model,"--slow",model,"--plan",model,
-    "--no-session","--max-time","8s","--print","Local tunnel proof."],{
+    "--no-session","--max-time",openvpn?"20s":"8s","--print","Local tunnel proof."],{
     cwd,detached:true,stdio:["ignore","pipe","pipe"],env:{...env,
-      OMP_VPN_BASE_URL:`https://127.0.0.1:${port}/v1`,OMP_VPN_ALT_BASE_URL:`https://127.0.0.1:${port}/alternate/v1`,
+      OMP_VPN_BASE_URL:`https://${openvpn?"198.51.100.10":"127.0.0.1"}:${port}/v1`,OMP_VPN_ALT_BASE_URL:`https://127.0.0.1:${port}/alternate/v1`,
       OMP_VPN_MODEL:"synthetic",OMP_VPN_CONTEXT_WINDOW:"8192",OMP_VPN_MAX_TOKENS:"512",OMP_VPN_API_KEY:"synthetic-only",
-      OMP_VPN_PROXY:`http://127.0.0.1:${proxy}`,OMP_VPN_SUBSCRIPTION_FILE:profile,OMP_VPN_SUBSCRIPTION_INDEX:"1",
-      OMP_VPN_SING_BOX:join(root,trusted?"trusted":"untrusted","sing-box"),NODE_EXTRA_CA_CERTS:ca,
+      OMP_VPN_PROXY:`http://127.0.0.1:${proxy}`,
+      ...(openvpn?{OMP_VPN_OPENVPN_FILE:profile,OMP_VPN_SING_BOX:singBox!}:{OMP_VPN_SUBSCRIPTION_FILE:profile,OMP_VPN_SUBSCRIPTION_INDEX:"1",OMP_VPN_SING_BOX:join(root,trusted?"trusted":"untrusted","sing-box")}),
+      NODE_EXTRA_CA_CERTS:ca,
     }
   });
   children.push(child);if(child.pid)groups.add(child.pid);
   let output="";child.stdout!.on("data",chunk=>{if(output.length<65536)output+=chunk.toString();});child.stderr!.resume();
-  const timeout=setTimeout(()=>{if(child.pid)try{process.kill(-child.pid,"SIGKILL");}catch{}},18000);
+  const timeout=setTimeout(()=>{if(child.pid)try{process.kill(-child.pid,"SIGKILL");}catch{}},openvpn?40000:18000);
   try {const [code]=await once(child,"exit");await proxyClosed(proxy);return {code,output};}
   finally{clearTimeout(timeout);}
 }
@@ -120,8 +121,9 @@ function checkTrace(count:number,source?:string,alternate=false) {
 try {
   const openssl=(args:string[])=>execFileSync("/usr/bin/openssl",args,{cwd:root,env,stdio:"ignore"});
   for(const name of ["ca","wrong"])openssl(["req","-x509","-newkey","rsa:2048","-nodes","-days","1","-subj","/CN=local-"+name,"-keyout",name+".key","-out",name+".pem","-addext","basicConstraints=critical,CA:TRUE"]);
-  await writeFile(join(root,"server.ext"),"subjectAltName=IP:127.0.0.1\nbasicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\n");
-  cert("receiver","ca");cert("origin","ca");
+  await writeFile(join(root,"server.ext"),"subjectAltName=IP:127.0.0.1,IP:198.51.100.10\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n");
+  await writeFile(join(root,"client.ext"),"basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=clientAuth\n");
+  cert("receiver","ca");cert("origin","ca");cert("client","ca",true);cert("wrong-client","wrong",true);
   // Only test-local Go trust. The launcher changes no routes, config, TLS flags
   // or invocation arguments; it merely execs the independently pinned binary.
   for(const [name,trust] of [["trusted",ca],["untrusted",join(root,"wrong.pem")]]) {
@@ -177,6 +179,65 @@ try {
     assert.ok(typeof result.code==="number"&&result.code!==0,"expected normal failure");checkTrace(0);
     assert.deepEqual(routes(),beforeRoutes);
     console.log("PASS "+protocol+": real receiver, direct alternate, invalid auth, untrusted receiver CA, outage; no routes changed");
+  }
+
+  // Both real OpenVPN endpoints run entirely in their own userspace IP stacks.
+  // TEST-NET target is deliberately unreachable through the host's only
+  // interface (lo). The server maps only this one virtual model port to the
+  // local TLS fixture, marking its source .2 like the other receivers.
+  const virtual = "198.51.100.10";
+  const directReachable = await new Promise<boolean>(resolve=>{
+    const socket=net.connect(originPort,virtual);
+    socket.once("connect",()=>{socket.destroy();resolve(true);});
+    socket.once("error",()=>resolve(false));
+    socket.setTimeout(500,()=>{socket.destroy();resolve(false);});
+  });
+  assert.equal(directReachable,false);
+  for(const network of ["udp","tcp"] as const) {
+    const protocol="openvpn-"+network;
+    const port=network==="udp"?await udpPort():await tcpPort();
+    let proxy=await tcpPort();while(proxy===port)proxy=await tcpPort();
+    const receiver=launch({log:{level:"info"},endpoints:[{
+      type:"openvpn-server",tag:"receiver",system:false,mode:"tls",network,listen:"127.0.0.1",listen_port:port,
+      address:["192.0.2.1/24"],topology:"subnet",tls:{certificate_path:join(root,"receiver.pem"),
+        key_path:join(root,"receiver.key"),client_certificate_path:ca,verify_client_certificate:"require",
+        client_name:"lab-client",client_name_type:"name",remote_certificate_tls:"client",certificate_profile:"preferred",version_min:"1.2"},
+      data_ciphers:["AES-256-GCM"],auth:"SHA256",push:{routes:[virtual+"/32"]},
+    }],outbounds:[{type:"direct",tag:"model",inet4_bind_address:"127.0.0.2"}],
+      route:{rules:[{ip_cidr:[virtual+"/32"],port:[originPort],action:"route",outbound:"model",override_address:"127.0.0.1"},{action:"reject"}],final:"model"}});
+    await delay(350);assert.equal(receiver.child.exitCode,null,"actual OpenVPN receiver failed to start");
+    const pem=async(name:string)=>(await readFile(join(root,name),"utf8")).trim();
+    const profileText=async(client:string,caName:string)=>[
+      "client","dev tun","proto "+(network==="tcp"?"tcp-client":"udp"),"remote 127.0.0.1 "+port,
+      "remote-cert-tls server","verify-x509-name 127.0.0.1 name","tls-cert-profile preferred","allow-compression no",
+      "data-ciphers AES-256-GCM","auth SHA256",
+      "<ca>",await pem(caName+".pem"),"</ca>","<cert>",await pem(client+".pem"),"</cert>","<key>",await pem(client+".key"),"</key>","",
+    ].join("\n");
+    const profile=join(root,protocol+".ovpn"), badClient=join(root,protocol+"-bad-client.ovpn"),badCA=join(root,protocol+"-bad-ca.ovpn");
+    await writeFile(profile,await profileText("client","ca"),{mode:0o600});
+    await writeFile(badClient,await profileText("wrong-client","ca"),{mode:0o600});
+    await writeFile(badCA,await profileText("client","wrong"),{mode:0o600});
+    caseId=protocol+"/positive";
+    let result=await runOmp(profile,originPort,proxy,"vpn-for-omp/synthetic",true,true);
+    assert.equal(result.code,0,`${caseId}: actual OMP failed`);assert.match(result.output,/Local protocol proof\./);
+    checkTrace(1,"127.0.0.2");assert.ok(receiver.connections()>0);
+    console.log(JSON.stringify({caseId,receiverConnections:receiver.connections(),protocol,backend:"sing-box 1.14.11",transport:"TLS/OpenVPN/"+network,virtualDestination:virtual}));
+    const received=receiver.connections();
+    caseId=protocol+"/alternate-direct";
+    result=await runOmp(profile,originPort,proxy,"alternate/synthetic",true,true);
+    assert.equal(result.code,0);assert.match(result.output,/Local protocol proof\./);
+    checkTrace(1,"127.0.0.1",true);assert.equal(receiver.connections(),received);
+    for(const [suffix,invalid] of [["wrong-client-certificate",badClient],["untrusted-server-ca",badCA]]) {
+      caseId=protocol+"/"+suffix;
+      result=await runOmp(invalid,originPort,proxy,"vpn-for-omp/synthetic",true,true);
+      assert.ok(typeof result.code==="number"&&result.code!==0,"expected normal failure");checkTrace(0);assert.equal(receiver.connections(),received);
+    }
+    await stop(receiver.child);
+    caseId=protocol+"/receiver-outage";
+    result=await runOmp(profile,originPort,proxy,"vpn-for-omp/synthetic",true,true);
+    assert.ok(typeof result.code==="number"&&result.code!==0,"expected normal failure");checkTrace(0);
+    assert.deepEqual(routes(),beforeRoutes);
+    console.log("PASS "+protocol+": real cert-authenticated userspace receiver, direct alternate, invalid certificates, outage; no routes changed");
   }
 }finally{
   for(const pid of groups)try{process.kill(-pid,"SIGKILL");}catch{}
