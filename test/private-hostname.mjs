@@ -1,0 +1,101 @@
+import assert from "node:assert/strict";
+import http from "node:http";
+import https from "node:https";
+import net from "node:net";
+import { once } from "node:events";
+import { spawn, execFileSync } from "node:child_process";
+import { mkdir, mkdtemp, writeFile, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const bun = process.env.OMP_TEST_BUN;
+const cli = process.env.OMP_TEST_CLI;
+assert.ok(bun && cli);
+const root = await mkdtemp(join(tmpdir(), "omp-vpn-tls-"));
+const home = join(root, "home"), cwd = join(root, "empty");
+await mkdir(home); await mkdir(cwd);
+const openssl = args => execFileSync("openssl", args, {cwd:root, stdio:"ignore"});
+openssl(["req","-x509","-newkey","rsa:2048","-nodes","-days","1","-subj","/CN=vomp-test-ca","-keyout","ca.key","-out","ca.pem","-addext","basicConstraints=critical,CA:TRUE"]);
+openssl(["req","-new","-newkey","rsa:2048","-nodes","-subj","/CN=corp-lab.invalid","-keyout","server.key","-out","server.csr"]);
+await writeFile(join(root,"server.ext"),"subjectAltName=DNS:corp-lab.invalid\nbasicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\n");
+openssl(["x509","-req","-in","server.csr","-CA","ca.pem","-CAkey","ca.key","-CAcreateserial","-days","1","-out","server.pem","-extfile","server.ext"]);
+let model = 0, direct = 0, connects = 0, tlsRejected = 0;
+const proxied = new Set(), sockets = new Set();
+const origin = https.createServer({
+  key:await readFile(join(root,"server.key")),
+  cert:await readFile(join(root,"server.pem")),
+}, (req,res) => {
+  if (!proxied.has(req.socket.remotePort)) {
+    direct++; res.writeHead(403).end(); return;
+  }
+  model++;
+  assert.equal(req.socket.servername, "corp-lab.invalid");
+  assert.equal(req.headers.authorization, "Bearer synthetic-only");
+  req.resume();
+  res.writeHead(200, {"content-type":"text/event-stream"});
+  const frame=(delta,finish_reason)=>"data: "+JSON.stringify({
+    id:"local-proof", object:"chat.completion.chunk", created:1, model:"synthetic",
+    choices:[{index:0,delta,finish_reason}],
+  })+"\n\n";
+  res.write(frame({role:"assistant",content:"TLS local "},null));
+  res.end(frame({content:"proof."},null)+frame({},"stop")+"data: [DONE]\n\n");
+});
+origin.on("tlsClientError",()=>tlsRejected++);
+origin.listen(0,"127.0.0.1"); await once(origin,"listening");
+const port=origin.address().port;
+const proxy=http.createServer((_req,res)=>res.writeHead(403).end());
+proxy.on("connect",(req,socket,head)=>{
+  if(req.url!=="corp-lab.invalid:"+port) { socket.end("HTTP/1.1 403 Forbidden\r\n\r\n"); return; }
+  connects++; sockets.add(socket);
+  const upstream=net.connect(port,"127.0.0.1");
+  sockets.add(upstream);
+  upstream.once("connect",()=>{
+    proxied.add(upstream.localPort);
+    socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+    if(head.length)upstream.write(head);
+    socket.pipe(upstream); upstream.pipe(socket);
+  });
+  socket.on("error",()=>upstream.destroy());
+  upstream.on("error",()=>socket.destroy());
+  socket.on("close",()=>upstream.destroy());
+  upstream.on("close",()=>socket.destroy());
+});
+proxy.listen(0,"127.0.0.1"); await once(proxy,"listening");
+const filename = name => fileURLToPath(new URL(name,import.meta.url));
+async function run({extension="../index.ts",ca=true}={}) {
+  const result=spawn(bun,[cli,"--cwd",cwd,"--untrusted-project","--offline",
+    "--no-extensions","--trusted-extension",filename(extension),
+    "--model","vpn-for-omp/synthetic","--smol","vpn-for-omp/synthetic",
+    "--slow","vpn-for-omp/synthetic","--plan","vpn-for-omp/synthetic",
+    "--no-session","--max-time","8s","--print","Local test."],{
+      cwd, stdio:["ignore","pipe","pipe"],
+      env:{HOME:home,PATH:process.env.PATH||"/usr/bin:/bin",TERM:"dumb",
+        OMP_VPN_BASE_URL:"https://corp-lab.invalid:"+port+"/v1",
+        OMP_VPN_MODEL:"synthetic",OMP_VPN_CONTEXT_WINDOW:"8192",OMP_VPN_MAX_TOKENS:"512",
+        OMP_VPN_API_KEY:"synthetic-only",OMP_VPN_ALT_BASE_URL:"https://corp-lab.invalid:"+port+"/alternate/v1",
+        OMP_VPN_PROXY:"http://127.0.0.1:"+proxy.address().port,
+        HTTP_PROXY:"http://127.0.0.1:1",HTTPS_PROXY:"http://127.0.0.1:1",
+        ALL_PROXY:"http://127.0.0.1:1",
+        ...(ca?{NODE_EXTRA_CA_CERTS:join(root,"ca.pem")}:{})
+      },
+    });
+  let stdout="",stderr="";
+  result.stdout.on("data",x=>stdout+=x); result.stderr.on("data",x=>stderr+=x);
+  const timer=setTimeout(()=>result.kill("SIGKILL"),15000);
+  const code=await new Promise(resolve=>result.on("exit",resolve));clearTimeout(timer);
+  return {code,stdout,stderr};
+}
+try {
+  const yes=await run();
+  assert.equal(yes.code,0,yes.stdout+yes.stderr);
+  assert.match(yes.stdout,/TLS local proof\./);
+  assert.equal(model,1); assert.equal(direct,0); assert.ok(connects>0);
+  console.log("PASS HTTPS/SSE: CONNECT sends corp-lab.invalid; proxy maps hostname to loopback; TLS SNI/SAN validated");
+  console.log("NOTE: proxy-local resolution demonstrated; syscall audit was unavailable (ptrace blocked)");
+} finally {
+  for(const socket of sockets)socket.destroy();
+  proxy.closeAllConnections();origin.closeAllConnections();
+  await Promise.all([new Promise(resolve=>proxy.close(resolve)),new Promise(resolve=>origin.close(resolve))]);
+  await rm(root, { recursive: true, force: true });
+}

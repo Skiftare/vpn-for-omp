@@ -66,6 +66,7 @@ export OMP_TEST_BUN="$(command -v bun)"
 export OMP_TEST_CLI="$work/node_modules/@oh-my-pi/pi-coding-agent/src/cli.ts"
 node "$work/plugin/test/integration.mjs"
 node "$work/plugin/test/https-alias.mjs"
+node "$work/plugin/test/private-hostname.mjs"
 ```
 
 The tests launch the actual OMP CLI with an empty temporary HOME/project and an explicit trusted extension, selecting a dummy loopback-only model. Auxiliary networking is restricted with --offline, no real provider keys are present, and ordinary HTTP proxies point at a closed loopback port. TLS test generates a local CA and server certificate with OpenSSL; that CA is trusted only in the test child process. TLS verification stays enabled. No generated keys are included in this repository.
@@ -75,6 +76,6 @@ Verified on Node 24.24.0, Bun 1.5.0 and actual OMP 19.8.15:
 - Stock OMP CLI: exactly one proxied model POST; both NO_PROXY guards; proxy outage; another available provider remains direct while the alias extension is loaded; missing extension alias cannot select alternate; missing key reference produces no model request (7/7).
 - Stock OMP CLI: HTTPS/SSE over CONNECT with local CA, rejected without CA and no model POST, missing exact alias with available alternate cannot fall back (3/3).
 
-HTTPS/CONNECT and alias behavior are tested with synthetic loopback only; actual corporate tunnel and private DNS are not tested.
+HTTPS/CONNECT and alias behavior are tested with synthetic loopback only. A synthetic private hostname, `corp-lab.invalid`, is forwarded by CONNECT and mapped locally by the proxy; TLS SNI/SAN is validated. Direct model POST was absent, but syscall-level DNS audit was blocked by the environment. Actual corporate tunnel and private DNS remain untested.
 
 References: [provider extension API](https://github.com/can1357/oh-my-pi/blob/022f05f52cfd3a3806e356b32be47909061ff249/packages/coding-agent/src/extensibility/extensions/types.ts#L2601-L2620), [provider dispatch](https://github.com/can1357/oh-my-pi/blob/022f05f52cfd3a3806e356b32be47909061ff249/packages/ai/src/stream.ts#L595-L614), [explicit model resolution](https://github.com/can1357/oh-my-pi/blob/022f05f52cfd3a3806e356b32be47909061ff249/packages/coding-agent/src/sdk.ts#L4160-L4190), [connection warmup](https://github.com/can1357/oh-my-pi/blob/022f05f52cfd3a3806e356b32be47909061ff249/packages/ai/src/providers/connection-prewarm.ts#L16-L43). The stock OMP upstream is MIT licensed; no upstream implementation is vendored here.
