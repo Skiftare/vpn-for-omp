@@ -17,7 +17,14 @@ The proxy is the VPN sidecar's entry point, not the VPN itself. Use an organizat
 Tested with the source distribution of OMP **19.8.15** (upstream commit
 [022f05f](https://github.com/can1357/oh-my-pi/commit/022f05f52cfd3a3806e356b32be47909061ff249)) and Bun **1.5.0**.
 
-Clone the extension, then load its absolute path with OMP's documented `--trusted-extension` option. Configure the endpoint and the actual model's metadata. Example POSIX shell configuration (replace all placeholders; PowerShell users can use `$env:NAME = 'value'`):
+Clone and review the trusted checkout. Install it once using OMP's ordinary local plugin manager:
+
+```sh
+omp plugin install /absolute/path/vpn-for-omp
+omp plugin list
+```
+
+OMP 19.8.15 links a local plugin checkout into its user plugin directory and enables it for following sessions; it does not copy the checkout. Keep that directory private/trusted, and review updates before loading them. The package is private and is not published to npm. Configure the endpoint and model metadata before starting OMP. Example POSIX shell configuration (replace all placeholders; PowerShell users can use `$env:NAME = 'value'`):
 
 ```sh
 export OMP_VPN_BASE_URL=https://your-authorized-llm.example/v1
@@ -26,10 +33,11 @@ export OMP_VPN_MODEL=your-model
 export OMP_VPN_CONTEXT_WINDOW=8192
 export OMP_VPN_MAX_TOKENS=512
 # Populate OMP_VPN_API_KEY securely in this session's environment first.
-omp --trusted-extension /absolute/path/vpn-for-omp/index.ts \
-  --model vpn-for-omp/your-model \
+omp --model vpn-for-omp/your-model \
   --smol vpn-for-omp/your-model --slow vpn-for-omp/your-model --plan vpn-for-omp/your-model
 ```
+
+To disable the installed plugin, use `omp plugin disable vpn-for-omp`; to re-enable, `omp plugin enable vpn-for-omp`; to remove the link, `omp plugin uninstall vpn-for-omp`. If you prefer a one-off exact extension allowlist instead of an installed plugin, use OMP's documented `--trusted-extension /absolute/path/vpn-for-omp/index.ts` option with the same model settings.
 
 - Base URL must be HTTPS, including the API base path if needed; HTTP loopback is accepted for synthetic tests. The proxy must be a running loopback HTTP listener with an explicit non-default port. URL userinfo, query and fragment are rejected.
 - The extension registers one `vpn-for-omp` provider/model with `openai-completions`, text input and no reasoning mode. Give its real positive context-window and output limits; OMP's estimated token costs are zero/unspecified here, not a statement that your service is free.
@@ -172,6 +180,8 @@ node test/private-hostname.ts
 ```
 
 The tests launch the actual OMP CLI with an empty temporary HOME/project and an explicit trusted extension, selecting a dummy loopback-only model. Auxiliary networking is restricted with --offline, no real provider keys are present, and ordinary HTTP proxies point at a closed loopback port. TLS test generates a local CA and server certificate with OpenSSL; that CA is trusted only in the test child process. TLS verification stays enabled. No generated keys are included in this repository.
+
+The stock plugin lifecycle regression uses an independent temporary checkout and empty HOME: `omp plugin install`, `plugin list`, ordinary CLI/SSE inference without a manual extension path, real RPC command discovery and invocation, and disable/uninstall.
 
 Verified with Node 24.24.0 native TS stripping, Bun 1.5.0, actual OMP 19.8.15 and official sing-box 1.14.11 (release hash verified):
 - Node and Bun: SSE streaming + direct independent request, abort, and proxy outage (3/3 each).
