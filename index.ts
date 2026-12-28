@@ -76,10 +76,13 @@ export default function vpnForOmp(pi: ExtensionAPI) {
 
   pi.registerProvider(provider, {
     baseUrl: base.href.replace(/\/$/, ""),
-    api: "openai-completions",
+    // The pinned OMP registry fingerprints untyped provider-level OpenAI APIs
+    // with its own GET requests, outside this stream hook. Declare the API on
+    // the static model instead: the public API supports per-model API, and
+    // the provider-level endpoint probe is then not admitted.
     apiKey: "OMP_VPN_API_KEY", // OMP resolves this environment reference.
     models: [{
-      id: modelId, name: modelId, input: ["text"], reasoning: false,
+      id: modelId, name: modelId, api: "openai-completions", input: ["text"], reasoning: false,
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       contextWindow, maxTokens,
     }],

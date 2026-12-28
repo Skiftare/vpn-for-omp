@@ -57,3 +57,41 @@ jobs:
           # No system trust-store/proxy/firewall/route modifications.
           & $bun test/https-alias.ts
           if ($LASTEXITCODE -ne 0) { throw 'Windows actual OMP HTTPS/CONNECT proof failed' }
+  linux-direct-guard:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Pinned OMP with no ambient proxies in a private loopback-only namespace
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/vpn-for-omp-direct-guard"
+          mkdir -p "$work/plugin"
+          npm install --prefix "$work" --ignore-scripts --no-audit --no-fund --save-exact \
+            --registry=https://registry.npmjs.org \
+            @oven/bun-linux-x64@1.5.0 @oh-my-pi/pi-coding-agent@19.8.15
+          node - "$work/package-lock.json" <<'JS'
+          const assert = require("node:assert/strict");
+          const packages = require(process.argv[2]).packages;
+          assert.equal(packages["node_modules/@oven/bun-linux-x64"].integrity, "sha512-D42dKQKqEJGGJ7ECSHkF8BV2M/nTP6ZJPr1p1ph3LHo79R4WPicLRDewd9O7yLRnExExNmr033YebWE8INHAPg==");
+          assert.equal(packages["node_modules/@oh-my-pi/pi-coding-agent"].integrity, "sha512-qTK/743j6BA03k97+2vlnYQ5jthXfJM168PjtmHECJEvG2nNYbfPyinRQYHZIasbsy/0WKsWjtytJDIDOufnLA==");
+          JS
+          cp ./*.ts package.json "$work/plugin/"
+          cp -R test "$work/plugin/"
+          bun="$work/node_modules/@oven/bun-linux-x64/bin/bun"
+          cli="$work/node_modules/@oh-my-pi/pi-coding-agent/src/cli.ts"
+          # Same private-namespace boundary as the AWG proof. Root touches only
+          # the new namespace's loopback, then drops all privilege before Bun.
+          sudo -n unshare --net -- /bin/bash -c '
+            set -euo pipefail
+            test "$(readlink /proc/self/ns/net)" != "$1"
+            /usr/sbin/ip link set lo up
+            exec /usr/bin/setpriv --reuid "$2" --regid "$3" --clear-groups \
+              --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-privs \
+              /usr/bin/env -i PATH="$(dirname "$5"):/usr/bin:/bin:/usr/sbin:/sbin" \
+              OMP_TEST_BUN="$5" OMP_TEST_CLI="$6" OMP_TEST_DIRECT_LOOPBACK=1 \
+              "$5" "$4/plugin/test/https-alias.ts"
+          ' -- "$(readlink /proc/self/ns/net)" "$(id -u)" "$(id -g)" "$work" "$bun" "$cli"
