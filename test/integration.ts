@@ -159,6 +159,24 @@ try {
     console.log("PASS: OpenVPN mode waits for explicit start, rejects subscription index and conflicting source");
 
   }
+  if (["linux", "darwin"].includes(process.platform)) {
+    const awgFile = join(root, "profile.conf"), awgBinary = join(root, "wireproxy");
+    const awgEnv = { OMP_VPN_AWG_FILE: awgFile, OMP_VPN_AWG_BINARY: awgBinary,
+      OMP_VPN_BASE_URL: new URL("v1", model).href.replace(/^http:/, "https:") };
+    await writeFile(awgFile, "synthetic-not-read-before-start", { mode: 0o600 });
+    const stopped = await run(awgEnv);
+    assert.notEqual(stopped.code, 0);
+    assert.match(stopped.stdout + stopped.stderr, /managed proxy is not ready/);
+    for (const extra of [{ OMP_VPN_SUBSCRIPTION_INDEX: "1" }, { OMP_VPN_SING_BOX: join(root, "sing-box") },
+      { OMP_VPN_OPENVPN_FILE: awgFile }, { OMP_VPN_PROXY_AUTH_FILE: awgFile }, { OMP_VPN_AWG_BINARY: "" }]) {
+      const conflict = await run({ ...awgEnv, ...extra });
+      assert.notEqual(conflict.code, 0);
+    }
+    assert.equal((output.match(/synthetic model request:/g) || []).length, 1);
+    assert.doesNotMatch(output, /direct fixture request rejected: POST/);
+    console.log("PASS: managed AmneziaWG alias waits for explicit start, rejects other source/backend/auth modes");
+  }
+
 } finally {
   child.kill("SIGTERM");
   await rm(root, { recursive: true, force: true });

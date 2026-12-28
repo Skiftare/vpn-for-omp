@@ -40,15 +40,20 @@ export default function vpnForOmp(pi: ExtensionAPI) {
   const file = process.env.OMP_VPN_SUBSCRIPTION_FILE;
   const urlFile = process.env.OMP_VPN_SUBSCRIPTION_URL_FILE;
   const openVpnFile = process.env.OMP_VPN_OPENVPN_FILE;
-  if ([file, urlFile, openVpnFile].filter(Boolean).length > 1) {
+  const awgFile = process.env.OMP_VPN_AWG_FILE;
+  const awgBinary = process.env.OMP_VPN_AWG_BINARY;
+  if ([file, urlFile, openVpnFile, awgFile].filter(Boolean).length > 1) {
     throw new Error("vpn-for-omp: choose one profile source");
   }
   const binary = process.env.OMP_VPN_SING_BOX;
   const selection = process.env.OMP_VPN_SUBSCRIPTION_INDEX;
   if (openVpnFile && selection) throw new Error("vpn-for-omp: OpenVPN takes one profile, not a subscription index");
-  const managed = file || urlFile || openVpnFile || binary || selection
-    ? new ManagedTunnel(binary || "", file || urlFile || openVpnFile || "", openVpnFile ? 1 : Number(selection),
-      Number(proxyUrl.port), openVpnFile ? "openvpn" : urlFile ? "url" : "file")
+  if ((awgFile || awgBinary) && (!awgFile || !awgBinary || binary || selection || file || urlFile || openVpnFile)) {
+    throw new Error("vpn-for-omp: AmneziaWG requires one private profile and its own backend");
+  }
+  const managed = awgFile || file || urlFile || openVpnFile || binary || selection
+    ? new ManagedTunnel(awgBinary || binary || "", awgFile || file || urlFile || openVpnFile || "", awgFile || openVpnFile ? 1 : Number(selection),
+      Number(proxyUrl.port), awgFile ? "awg" : openVpnFile ? "openvpn" : urlFile ? "url" : "file")
     : undefined;
   if (managed && !/^http:\/\/127\.0\.0\.1:\d+\/?$/.test(rawProxy || "")) {
     throw new Error("vpn-for-omp: managed proxy requires literal 127.0.0.1 and port");
@@ -58,8 +63,8 @@ export default function vpnForOmp(pi: ExtensionAPI) {
     throw new Error("vpn-for-omp: proxy auth file requires external mode and absolute path");
   }
   const base = endpoint(process.env.OMP_VPN_BASE_URL);
-  if (authFile && base.protocol !== "https:") {
-    throw new Error("vpn-for-omp: external authenticated proxy requires HTTPS origin");
+  if ((authFile || awgFile) && base.protocol !== "https:") {
+    throw new Error("vpn-for-omp: authenticated proxy mode requires HTTPS origin");
   }
   const modelId = process.env.OMP_VPN_MODEL;
   if (!modelId || /\s/.test(modelId)) throw new Error("vpn-for-omp: OMP_VPN_MODEL is required");
@@ -99,11 +104,13 @@ export default function vpnForOmp(pi: ExtensionAPI) {
             throw new Error("vpn-for-omp: request origin not allowed");
           }
           let externalProxy;
+          const transportOptions = init as (RequestInit & { tls?: { rejectUnauthorized?: boolean }; verbose?: boolean | string }) | undefined;
+          if ((authFile || awgFile) && (transportOptions?.tls?.rejectUnauthorized === false || transportOptions?.verbose ||
+              process.env.NODE_TLS_REJECT_UNAUTHORIZED === "0" ||
+              (process.env.BUN_CONFIG_VERBOSE_FETCH && process.env.BUN_CONFIG_VERBOSE_FETCH !== "0"))) {
+            throw new Error("vpn-for-omp: insecure TLS or verbose fetch is not allowed with proxy credentials");
+          }
           if (authFile) {
-            if (process.env.NODE_TLS_REJECT_UNAUTHORIZED === "0" ||
-                (process.env.BUN_CONFIG_VERBOSE_FETCH && process.env.BUN_CONFIG_VERBOSE_FETCH !== "0")) {
-              throw new Error("vpn-for-omp: insecure TLS or verbose fetch is not allowed with proxy credentials");
-            }
             const auth = await readProxyAuth(authFile);
             assertProxyAllowed();
             externalProxy = {
@@ -131,7 +138,7 @@ export default function vpnForOmp(pi: ExtensionAPI) {
   });
   if (managed) {
     pi.registerCommand("vpn-start", {
-      description: "Start the explicitly selected sing-box profile or subscription",
+      description: "Start the explicitly selected managed profile or subscription",
       handler: async (_args, ctx) => {
         try {
           assertProxyAllowed();
@@ -142,7 +149,7 @@ export default function vpnForOmp(pi: ExtensionAPI) {
       },
     });
     pi.registerCommand("vpn-stop", {
-      description: "Stop the owned sing-box child",
+      description: "Stop the owned backend child",
       handler: async (_args, ctx) => {
         try { await managed.stop(); }
         catch { ctx.ui.notify("vpn-for-omp: child stop failed; inference blocked", "error"); }

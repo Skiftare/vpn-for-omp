@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import { createConnection } from "node:net";
 import { fetchSubscription, readSubscription, readPrivateProfile, subscriptionConfig, type ProxyAuth } from "./subscription";
 import { openVpnConfig } from "./openvpn";
+import { awgConfig } from "./awg";
 
 type Child = ReturnType<typeof Bun.spawn>;
 type State = "stopped" | "checking" | "starting" | "ready" | "stopping";
@@ -46,10 +47,14 @@ export class ManagedTunnel {
   #auth?: ProxyAuth;
   #bootstrap?: AbortController;
 
-  constructor(private binary: string, private file: string, private index: number, private port: number, private source: "file" | "url" | "openvpn" = "file") {
-    if (!isAbsolute(binary) || !/^sing-box(?:\.exe)?$/i.test(basename(binary)) ||
+  constructor(private binary: string, private file: string, private index: number, private port: number, private source: "file" | "url" | "openvpn" | "awg" = "file") {
+    if (source === "awg" && !["linux", "darwin"].includes(process.platform)) {
+      throw new Error("vpn-for-omp: managed AmneziaWG requires POSIX stdin; use external proxy on Windows");
+    }
+    const validBinary = source === "awg" ? /^wireproxy$/i : /^sing-box(?:\.exe)?$/i;
+    if (!isAbsolute(binary) || !validBinary.test(basename(binary)) ||
         !isAbsolute(file) || !Number.isSafeInteger(index) || index < 1) {
-      throw new Error("vpn-for-omp: managed mode needs an absolute sing-box binary, file and positive index");
+      throw new Error("vpn-for-omp: managed mode needs an absolute trusted backend binary, file and positive index");
     }
   }
 
@@ -76,8 +81,10 @@ export class ManagedTunnel {
     for (const key of ["PATH", "SystemRoot", "WINDIR", "TEMP", "TMP", "TMPDIR"]) {
       if (process.env[key]) env[key] = process.env[key]!;
     }
-    // Official sing-box reads '-c stdin'. No secret in argv, files or logs.
-    return Bun.spawn([this.binary, command, "-c", "stdin"], {
+    // sing-box uses its native stdin option; POSIX awg-wireproxy accepts
+    // /dev/stdin as a config-file path. No generated secret file, argv or logs.
+    const args = this.source === "awg" ? [command === "check" ? "-n" : "-s", "-c", "/dev/stdin"] : [command, "-c", "stdin"];
+    return Bun.spawn([this.binary, ...args], {
       env, stdin: new Blob([config]), stdout: "ignore", stderr: "ignore",
     });
   }
@@ -91,10 +98,10 @@ export class ManagedTunnel {
       this.#auth = auth;
       const subscription = this.source === "url"
         ? await fetchSubscription(this.file, (this.#bootstrap = new AbortController()).signal)
-        : this.source === "openvpn" ? await readPrivateProfile(this.file) : await readSubscription(this.file);
+        : this.source === "openvpn" || this.source === "awg" ? await readPrivateProfile(this.file) : await readSubscription(this.file);
       if (this.#epoch !== epoch) throw new Error();
       this.#bootstrap = undefined;
-      const config = JSON.stringify(this.source === "openvpn"
+      const config = this.source === "awg" ? awgConfig(subscription, this.port, auth) : JSON.stringify(this.source === "openvpn"
         ? openVpnConfig(subscription, this.port, auth)
         : subscriptionConfig(subscription, this.index, this.port, auth));
       const check = this.#child = this.#spawn("check", config);
