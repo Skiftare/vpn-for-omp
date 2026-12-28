@@ -2,38 +2,59 @@ import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 
-function endpoint(value: string | undefined, loopbackOnly = false): string {
+const provider = "vpn-for-omp";
+
+function endpoint(value: string | undefined, loopbackOnly = false): URL {
   const url = new URL(value ?? "");
   const loopback = url.hostname === "127.0.0.1" && url.protocol === "http:";
-  if (url.username || url.password || url.search || url.hash || url.pathname !== "/" ||
-      (loopbackOnly ? !loopback || !url.port : !loopback && url.protocol !== "https:")) {
+  if (url.username || url.password || url.search || url.hash ||
+      (loopbackOnly ? !loopback || !url.port || url.pathname !== "/" :
+        !loopback && url.protocol !== "https:")) {
     throw new Error("vpn-for-omp: invalid endpoint");
   }
-  return url.origin;
+  return url;
+}
+
+function positiveInteger(name: string): number {
+  const value = Number(process.env[name]);
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new Error(`vpn-for-omp: ${name} must be a positive integer`);
+  }
+  return value;
 }
 
 function assertProxyAllowed() {
-  // Bun NO_PROXY can bypass even an explicit proxy option. Reject rather
-  // than modifying process env or risking a direct model connection.
+  // Bun NO_PROXY can bypass even an explicit proxy option.
   if (process.env.NO_PROXY?.trim() || process.env.no_proxy?.trim()) {
     throw new Error("vpn-for-omp: NO_PROXY is set; refusing unverified proxy bypass");
   }
 }
 
 export default function vpnForOmp(pi: ExtensionAPI) {
-  const provider = process.env.OMP_VPN_PROVIDER;
-  if (!provider || !/^[a-z0-9][a-z0-9-]*$/.test(provider)) {
-    throw new Error("vpn-for-omp: OMP_VPN_PROVIDER is required");
-  }
-  const proxy = endpoint(process.env.OMP_VPN_PROXY, true);
-  const origin = endpoint(process.env.OMP_VPN_ORIGIN);
-  const status = `Proxy: ${provider} (OpenAI-compatible HTTP/SSE; ${proxy})`;
+  const proxy = endpoint(process.env.OMP_VPN_PROXY, true).origin;
+  const base = endpoint(process.env.OMP_VPN_BASE_URL);
+  const modelId = process.env.OMP_VPN_MODEL;
+  if (!modelId || /\s/.test(modelId)) throw new Error("vpn-for-omp: OMP_VPN_MODEL is required");
+  if (!process.env.OMP_VPN_API_KEY?.trim()) throw new Error("vpn-for-omp: OMP_VPN_API_KEY is required");
+  const contextWindow = positiveInteger("OMP_VPN_CONTEXT_WINDOW");
+  const maxTokens = positiveInteger("OMP_VPN_MAX_TOKENS");
+  if (maxTokens > contextWindow) throw new Error("vpn-for-omp: maxTokens exceeds contextWindow");
+  const status = `Proxy: ${provider}/${modelId} (configured HTTP/SSE via ${proxy})`;
 
   pi.registerProvider(provider, {
+    baseUrl: base.href.replace(/\/$/, ""),
+    api: "openai-completions",
+    apiKey: "OMP_VPN_API_KEY", // OMP resolves this environment reference.
+    models: [{
+      id: modelId, name: modelId, input: ["text"], reasoning: false,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow, maxTokens,
+    }],
     stream(model, context, options) {
       assertProxyAllowed();
-      if (model.api !== "openai-completions" || model.transport === "pi-native") {
-        throw new Error("vpn-for-omp: unsupported model transport");
+      if (model.provider !== provider || model.id !== modelId ||
+          model.api !== "openai-completions" || model.transport === "pi-native") {
+        throw new Error("vpn-for-omp: unexpected model or transport");
       }
       const originalFetch = options.fetch ?? globalThis.fetch;
       return streamOpenAICompletions(model as Model<"openai-completions">, context, {
@@ -41,7 +62,7 @@ export default function vpnForOmp(pi: ExtensionAPI) {
         fetch: (input, init) => {
           assertProxyAllowed();
           const url = new URL(input instanceof Request ? input.url : input);
-          if (url.origin !== origin || url.username || url.password) {
+          if (url.origin !== base.origin || url.username || url.password) {
             throw new Error("vpn-for-omp: request origin not allowed");
           }
           return originalFetch(input, {

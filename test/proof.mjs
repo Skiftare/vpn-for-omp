@@ -15,6 +15,18 @@ let model = 0, proxy = 0, tool = 0, cancelled = false;
 let finish;
 const serving = process.argv.includes("--serve");
 const origin = await listen((req, res) => {
+  if (serving && req.url === "/alternate/v1/chat/completions" && req.headers["x-proof-proxy"] !== "1") {
+    console.log("direct alternate model request");
+    req.resume();
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    const data = (delta, finish_reason) => "data: " + JSON.stringify({
+      id: "alternate-proof", object: "chat.completion.chunk", created: 1,
+      model: "synthetic", choices: [{ index: 0, delta, finish_reason }],
+    }) + "\n\n";
+    res.end(data({ role: "assistant", content: "Alternate direct." }, null) +
+      data({}, "stop") + "data: [DONE]\n\n");
+    return;
+  }
   if (serving && req.headers["x-proof-proxy"] !== "1") {
     console.log("direct fixture request rejected:", req.method, req.url);
     res.writeHead(403).end();
@@ -24,6 +36,7 @@ const origin = await listen((req, res) => {
   assert.equal(req.headers["x-proof-proxy"], "1");
   res.writeHead(200, { "content-type": "text/event-stream" });
   if (serving) {
+    assert.equal(req.headers.authorization, "Bearer synthetic-only");
     req.resume();
     const frame = (delta, finish_reason) => "data: " + JSON.stringify({
       id: "local-proof", object: "chat.completion.chunk", created: 1,

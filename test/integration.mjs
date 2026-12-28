@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir } from "node:fs/promises";
+import { mkdtemp, mkdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -14,10 +14,11 @@ const cwd = join(root, "empty");
 await mkdir(home);
 await mkdir(cwd);
 const fixture = fileURLToPath(new URL("./proof.mjs", import.meta.url));
-const extension = fileURLToPath(new URL("./fixture-extension.ts", import.meta.url));
+const extension = fileURLToPath(new URL("../index.ts", import.meta.url));
 const child = spawn(process.execPath, [fixture, "--serve"], {
   stdio: ["ignore", "pipe", "inherit"],
 });
+const alternate = fileURLToPath(new URL("./alternate.ts", import.meta.url));
 let output = "";
 try {
   const [model, proxy] = await new Promise((resolve, reject) => {
@@ -30,15 +31,17 @@ try {
     });
     child.on("exit", () => { clearTimeout(timeout); reject(new Error("Fixture failed")); });
   });
-  async function run(extraEnv = {}) {
+  async function run(extraEnv = {}, selector = "vpn-for-omp/synthetic", load = [extension]) {
     const result = spawn(bun, [cli, "--cwd", cwd, "--untrusted-project",
-      "--offline", "--no-extensions", "--trusted-extension", extension,
-      "--model", "vomp-proof/synthetic", "--smol", "vomp-proof/synthetic",
-      "--slow", "vomp-proof/synthetic", "--plan", "vomp-proof/synthetic",
+      "--offline", "--no-extensions", ...load.flatMap(path => ["--trusted-extension", path]),
+      "--model", selector, "--smol", selector, "--slow", selector, "--plan", selector,
       "--no-session", "--max-time", "8s", "--print", "Local test."], {
       cwd, stdio: ["ignore", "pipe", "pipe"],
       env: { HOME: home, PATH: process.env.PATH || "/usr/bin:/bin", TERM: "dumb",
-        OMP_VPN_PROVIDER: "vomp-proof", OMP_VPN_ORIGIN: model, OMP_VPN_PROXY: proxy,
+        OMP_VPN_BASE_URL: new URL("v1", model).href, OMP_VPN_PROXY: proxy,
+        OMP_VPN_MODEL: "synthetic", OMP_VPN_CONTEXT_WINDOW: "8192",
+        OMP_VPN_MAX_TOKENS: "512", OMP_VPN_API_KEY: "synthetic-only",
+        OMP_VPN_ALT_BASE_URL: new URL("alternate/v1", model).href,
         HTTP_PROXY: "http://127.0.0.1:1", HTTPS_PROXY: "http://127.0.0.1:1",
         ALL_PROXY: "http://127.0.0.1:1", ...extraEnv,
       },
@@ -72,6 +75,28 @@ try {
   assert.equal((output.match(/synthetic model request:/g) || []).length, 1);
   assert.doesNotMatch(output, /direct fixture request rejected: POST/);
   console.log("PASS: actual OMP proxy outage cannot fall back to direct POST");
+
+  const other = await run({ NO_PROXY: "127.0.0.1" }, "alternate/synthetic", [extension, alternate]);
+  assert.equal(other.code, 0, other.stdout + other.stderr + output);
+  assert.match(other.stdout, /Alternate direct\./);
+  assert.equal((output.match(/synthetic model request:/g) || []).length, 1);
+  assert.equal((output.match(/direct alternate model request/g) || []).length, 1);
+  console.log("PASS: other provider stays direct despite active alias extension");
+
+  const missing = await run({}, "vpn-for-omp/synthetic", [alternate]);
+  assert.notEqual(missing.code, 0);
+  assert.match(missing.stdout + missing.stderr, /not found|No model|Unknown model/i);
+  assert.equal((output.match(/synthetic model request:/g) || []).length, 1);
+  assert.equal((output.match(/direct alternate model request/g) || []).length, 1);
+  assert.doesNotMatch(output, /direct fixture request rejected: POST/);
+  console.log("PASS: missing alias extension does not select another provider");
+
+  const unconfigured = await run({ OMP_VPN_API_KEY: "" });
+  assert.notEqual(unconfigured.code, 0);
+  assert.equal((output.match(/synthetic model request:/g) || []).length, 1);
+  assert.doesNotMatch(output, /direct fixture request rejected: POST/);
+  console.log("PASS: missing alias key reference produces no model request");
 } finally {
   child.kill("SIGTERM");
+  await rm(root, { recursive: true, force: true });
 }
