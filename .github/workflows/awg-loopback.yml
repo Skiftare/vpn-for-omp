@@ -1,0 +1,74 @@
+name: One-off AWG loopback proof
+
+on:
+  push:
+    branches: [ci/awg-loopback]
+
+permissions:
+  contents: read
+
+jobs:
+  loopback:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: bropines/awg-wireproxy
+          ref: 02588433b6328171b594d76f3f16bd3404258a83 # v2.1.0; source, not a prebuilt executable
+          path: awg-source
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version: '1.27.1'
+          cache: false
+          check-latest: false
+      - name: Build pinned backend and prepare isolated OMP fixture
+        shell: bash
+        env:
+          GOTOOLCHAIN: local
+          GOWORK: off
+          GOPROXY: https://proxy.golang.org
+          GOSUMDB: sum.golang.org
+          CGO_ENABLED: '0'
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/awg-loopback-proof"
+          mkdir -p "$work/plugin/test"
+          test "$(git -C awg-source rev-parse HEAD)" = 02588433b6328171b594d76f3f16bd3404258a83
+          test "$(go env GOVERSION)" = go1.27.1
+          (cd awg-source; go mod download; go mod verify; go build -mod=readonly -trimpath -ldflags '-X main.version=2.1.0' -o "$work/wireproxy" ./cmd/wireproxy)
+          npm install --prefix "$work" --ignore-scripts --no-audit --no-fund --save-exact \
+            --registry=https://registry.npmjs.org \
+            @oven/bun-linux-x64@1.5.0 @oh-my-pi/pi-coding-agent@19.8.15
+          node - "$work/package-lock.json" <<'JS'
+          const assert = require("node:assert/strict");
+          const packages = require(process.argv[2]).packages;
+          assert.equal(packages["node_modules/@oven/bun-linux-x64"].integrity, "sha512-D42dKQKqEJGGJ7ECSHkF8BV2M/nTP6ZJPr1p1ph3LHo79R4WPicLRDewd9O7yLRnExExNmr033YebWE8INHAPg==");
+          assert.equal(packages["node_modules/@oh-my-pi/pi-coding-agent"].integrity, "sha512-qTK/743j6BA03k97+2vlnYQ5jthXfJM168PjtmHECJEvG2nNYbfPyinRQYHZIasbsy/0WKsWjtytJDIDOufnLA==");
+          JS
+          cp ./*.ts package.json "$work/plugin/"
+          cp test/awg-loopback.ts "$work/plugin/test/"
+      - name: Test in private network namespace with no public interfaces or routes
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/awg-loopback-proof"
+          bun="$work/node_modules/@oven/bun-linux-x64/bin/bun"
+          cli="$work/node_modules/@oh-my-pi/pi-coding-agent/src/cli.ts"
+          # Root initializes ONLY the new namespace's loopback, then irrevocably
+          # drops privileges/capabilities before running any fixture or backend.
+          # A denied namespace fails the job; never retry on the host network.
+          sudo -n unshare --net -- /bin/bash -c '
+            set -euo pipefail
+            test "$(readlink /proc/self/ns/net)" != "$1"
+            /usr/sbin/ip link set lo up
+            exec /usr/bin/setpriv --reuid "$2" --regid "$3" --clear-groups \
+              --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-privs \
+              /usr/bin/env -i PATH="$(dirname "$5"):/usr/bin:/bin:/usr/sbin:/sbin" \
+              OMP_TEST_BUN="$5" OMP_TEST_CLI="$6" OMP_TEST_AWG="$4/wireproxy" \
+              "$5" "$4/plugin/test/awg-loopback.ts"
+          ' -- "$(readlink /proc/self/ns/net)" "$(id -u)" "$(id -g)" "$work" "$bun" "$cli"
