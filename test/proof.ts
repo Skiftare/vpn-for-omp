@@ -27,6 +27,9 @@ let finish: (() => void) | undefined;
 const serving = process.argv.includes("--serve");
 const origin = await listen((req, res) => {
   if (serving && req.url === "/alternate/v1/chat/completions" && req.headers["x-proof-proxy"] !== "1") {
+    assert.equal(req.method, "POST");
+    assert.equal(req.headers.authorization, "Bearer synthetic-alternate-only");
+    assert.equal(req.headers["proxy-authorization"], undefined);
     console.log("direct alternate model request");
     req.resume();
     res.writeHead(200, { "content-type": "text/event-stream" });
