@@ -34,6 +34,7 @@ const home = join(root, "home"), cwd = join(root, "empty");
 await mkdir(home, { mode: 0o700 }); await mkdir(cwd);
 const env = { HOME: home, PATH: process.env.PATH || "/usr/bin:/bin", TERM: "dumb" };
 const children: ChildProcess[] = [];
+const ompGroups = new Set<number>();
 let origin: https.Server | undefined;
 const peer = "192.0.2.1", client = "192.0.2.2"; // TEST-NET only, not host addresses
 const username = "synthetic", password = randomBytes(32).toString("base64url");
@@ -100,25 +101,40 @@ async function directUnavailable(port: number) {
   });
   assert.equal(ok, false, "virtual service must not be reachable via host networking");
 }
-async function runOmp(port: number, proxy: number, authFile: string) {
-  const extension = fileURLToPath(new URL("../index.ts", import.meta.url));
+async function proxyClosed(port: number) {
+  for (let i = 0; i < 20; i++) {
+    const open = await new Promise<boolean>((resolve, reject) => {
+      const socket = net.createConnection({ host: "127.0.0.1", port });
+      socket.once("connect", () => { socket.destroy(); resolve(true); });
+      socket.once("error", error => (error as NodeJS.ErrnoException).code === "ECONNREFUSED" ? resolve(false) : reject(error));
+      socket.setTimeout(300, () => { socket.destroy(); reject(new Error("listener probe timeout")); });
+    });
+    if (!open) return;
+    await delay(50);
+  }
+  throw new Error("owned managed proxy still listening after OMP shutdown");
+}
+async function runOmp(port: number, proxy: number, configFile: string, mode: "external" | "managed" | "unstarted" = "external") {
+  const extension = fileURLToPath(new URL(mode === "managed" ? "./managed-awg-extension.ts" : "../index.ts", import.meta.url));
   const selected = "vpn-for-omp/synthetic";
   const proc = spawn(bun!, [cli!, "--cwd", cwd, "--untrusted-project", "--offline", "--no-extensions",
     "--trusted-extension", extension, "--model", selected, "--smol", selected, "--slow", selected, "--plan", selected,
     "--no-session", "--max-time", "8s", "--print", "Local tunnel proof."], {
-    cwd, stdio: ["ignore", "pipe", "pipe"], env: {
+    cwd, detached: true, stdio: ["ignore", "pipe", "pipe"], env: {
       ...env, OMP_VPN_BASE_URL: `https://${peer}:${port}/v1`, OMP_VPN_MODEL: "synthetic",
       OMP_VPN_CONTEXT_WINDOW: "8192", OMP_VPN_MAX_TOKENS: "512", OMP_VPN_API_KEY: "synthetic-only",
-      OMP_VPN_PROXY: `http://127.0.0.1:${proxy}`, OMP_VPN_PROXY_AUTH_FILE: authFile,
+      OMP_VPN_PROXY: `http://127.0.0.1:${proxy}`,
+      ...(mode === "external" ? { OMP_VPN_PROXY_AUTH_FILE: configFile } : { OMP_VPN_AWG_FILE: configFile, OMP_VPN_AWG_BINARY: awg! }),
       NODE_EXTRA_CA_CERTS: join(root, "ca.pem"), HTTP_PROXY: "http://127.0.0.1:1",
       HTTPS_PROXY: "http://127.0.0.1:1", ALL_PROXY: "http://127.0.0.1:1",
     },
   });
   children.push(proc);
+  if (proc.pid) ompGroups.add(proc.pid);
   let output = "";
   proc.stdout!.on("data", chunk => { if (output.length < 65536) output += chunk.toString(); });
   proc.stderr!.resume(); // Never expose even synthetic profile/config diagnostics.
-  const timer = setTimeout(() => proc.kill("SIGKILL"), 18000);
+  const timer = setTimeout(() => { if (proc.pid) try { process.kill(-proc.pid, "SIGKILL"); } catch { /* owned group already exited */ } }, 18000);
   try { const [code] = await once(proc, "exit"); return { code, output }; }
   finally { clearTimeout(timer); }
 }
@@ -184,13 +200,29 @@ try {
   assert.ok(!success.output.includes(password));
   await directUnavailable(virtual); assertIsolated();
   console.log("PASS actual stock OMP HTTPS/SSE reaches virtual peer through AWG; no host route and no proxy-auth leak");
+  await stop(sidecar); await proxyClosed(proxy);
+  // Reuse the same synthetic AWG peer, but let the production plugin own the
+  // client process, generated auth and in-memory profile, without ListenPort.
+  const privateProfile = join(root, "managed-client.conf");
+  await writeFile(privateProfile, config(client, peer, clientUdp, serverUdp, c.private, s.public)
+    .replace(`ListenPort = ${clientUdp}\n`, ""), { mode: 0o600 });
+  const notStarted = await runOmp(virtual, proxy, privateProfile, "unstarted");
+  assert.notEqual(notStarted.code, 0); assert.equal(posts, 1); await proxyClosed(proxy);
+  console.log("PASS managed AWG alias cannot infer until its explicit /vpn-start handler runs");
+  const managedSuccess = await runOmp(virtual, proxy, privateProfile, "managed");
+  assert.equal(managedSuccess.code, 0, "actual OMP managed AWG TLS inference failed");
+  assert.match(managedSuccess.output, /AWG local proof\./); assert.equal(posts, 2);
+  await proxyClosed(proxy); await directUnavailable(virtual); assertIsolated();
+  console.log("PASS actual OMP /vpn-start handler checks/runs backend via POSIX stdin, streams through AWG and stops owned child on shutdown");
   await stop(server);
-  const outage = await runOmp(virtual, proxy, authFile);
-  assert.notEqual(outage.code, 0); assert.equal(posts, 1);
-  assert.ok(!outage.output.includes(password));
-  await directUnavailable(virtual); assertIsolated();
-  console.log("PASS peer outage never falls back to direct model endpoint");
+  const outage = await runOmp(virtual, proxy, privateProfile, "managed");
+  assert.notEqual(outage.code, 0); assert.equal(posts, 2);
+  await proxyClosed(proxy); await directUnavailable(virtual); assertIsolated();
+  console.log("PASS managed peer outage never falls back to direct model endpoint");
 } finally {
+  // If a timed-out OMP process failed to clean up its child, terminate only
+  // the test's own detached process group, never unrelated processes.
+  for (const group of ompGroups) try { process.kill(-group, "SIGKILL"); } catch { /* already exited */ }
   for (const child of children.reverse()) await stop(child);
   origin?.closeAllConnections();
   if (origin?.listening) await new Promise<void>(resolve => origin!.close(() => resolve()));

@@ -51,7 +51,7 @@ jobs:
           assert.equal(packages["node_modules/@oh-my-pi/pi-coding-agent"].integrity, "sha512-qTK/743j6BA03k97+2vlnYQ5jthXfJM168PjtmHECJEvG2nNYbfPyinRQYHZIasbsy/0WKsWjtytJDIDOufnLA==");
           JS
           cp ./*.ts package.json "$work/plugin/"
-          cp test/awg-loopback.ts "$work/plugin/test/"
+          cp test/awg-loopback.ts test/managed-awg-extension.ts "$work/plugin/test/"
       - name: Test in private network namespace with no public interfaces or routes
         shell: bash
         run: |
