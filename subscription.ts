@@ -1,4 +1,4 @@
-// Local, explicitly selected subscription only. Never fetch or print a link.
+// Parse an explicitly selected text/base64 list; never follow links from its content.
 import { constants } from "node:fs";
 import { lstat, open } from "node:fs/promises";
 import { isIP } from "node:net";
@@ -158,24 +158,73 @@ export function subscriptionConfig(text: string, index: number, listenPort: numb
   }
 }
 
-export async function readSubscription(path: string) {
+async function readLocalText(path: string, limit: number, privateOnly = false) {
   try {
     const before = await lstat(path);
-    if (!before.isFile() || before.size > LIMIT) fail();
+    if (!before.isFile() || before.size > limit) fail();
     // Reject links and special files, and bound the read even if a file grows.
     const file = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
     try {
       const info = await file.stat();
-      if (!info.isFile() || info.size > LIMIT || info.dev !== before.dev || info.ino !== before.ino) fail();
-      const bytes = Buffer.alloc(LIMIT + 1);
+      if (!info.isFile() || info.size > limit || info.dev !== before.dev || info.ino !== before.ino) fail();
+      if (privateOnly && process.platform !== "win32" &&
+          ((info.mode & 0o077) !== 0 || (typeof process.getuid === "function" && info.uid !== process.getuid()))) fail();
+      const bytes = Buffer.alloc(limit + 1);
       let offset = 0;
       while (offset < bytes.length) {
         const { bytesRead } = await file.read(bytes, offset, bytes.length - offset, null);
         if (!bytesRead) break;
         offset += bytesRead;
       }
-      if (offset > LIMIT) fail();
+      if (offset > limit) fail();
       return new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, offset));
     } finally { await file.close(); }
   } catch { return fail(); }
+}
+
+export function readSubscription(path: string) {
+  return readLocalText(path, LIMIT);
+}
+
+// Fetch only the URL explicitly supplied in a private local file. This is a
+// separate bootstrap request on the existing host network, not model traffic.
+export async function fetchSubscription(path: string, stop?: AbortSignal, timeoutMs = 10_000) {
+  let response: Response | undefined;
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  try {
+    const raw = (await readLocalText(path, 8192, true)).trim();
+    if (!raw || /\s/.test(raw)) fail();
+    const url = new URL(raw);
+    if (url.protocol !== "https:" || !url.hostname || url.username || url.password || url.hash) fail();
+    if (process.env.NODE_TLS_REJECT_UNAUTHORIZED === "0" ||
+        (process.env.BUN_CONFIG_VERBOSE_FETCH && process.env.BUN_CONFIG_VERBOSE_FETCH !== "0")) fail();
+    const timeout = AbortSignal.timeout(timeoutMs);
+    const signal = stop ? AbortSignal.any([stop, timeout]) : timeout;
+    signal.throwIfAborted();
+    response = await fetch(url, {
+      method: "GET", redirect: "error", signal, tls: { rejectUnauthorized: true },
+    } as RequestInit & { tls: { rejectUnauthorized: boolean } });
+    if (!response.ok || !response.body) fail();
+    const declared = response.headers.get("content-length");
+    if (declared !== null && Number(declared) > LIMIT) fail();
+    reader = response.body.getReader();
+    const bytes = Buffer.alloc(LIMIT);
+    let offset = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value.byteLength > LIMIT - offset) fail();
+      bytes.set(value, offset);
+      offset += value.byteLength;
+    }
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, offset));
+  } catch {
+    // Network and URL errors can include the tokenized source URL. Never surface them.
+    throw new Error("vpn-for-omp: subscription URL unavailable or rejected");
+  } finally {
+    try {
+      if (reader) await reader.cancel();
+      else await response?.body?.cancel();
+    } catch { /* abort/closed response */ }
+  }
 }

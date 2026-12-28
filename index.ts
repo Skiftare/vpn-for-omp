@@ -36,10 +36,12 @@ export default function vpnForOmp(pi: ExtensionAPI) {
   const proxyUrl = endpoint(rawProxy, true);
   const proxy = proxyUrl.origin;
   const file = process.env.OMP_VPN_SUBSCRIPTION_FILE;
+  const urlFile = process.env.OMP_VPN_SUBSCRIPTION_URL_FILE;
+  if (file && urlFile) throw new Error("vpn-for-omp: choose one subscription source");
   const binary = process.env.OMP_VPN_SING_BOX;
   const selection = process.env.OMP_VPN_SUBSCRIPTION_INDEX;
-  const managed = file || binary || selection
-    ? new ManagedTunnel(binary || "", file || "", Number(selection), Number(proxyUrl.port))
+  const managed = file || urlFile || binary || selection
+    ? new ManagedTunnel(binary || "", file || urlFile || "", Number(selection), Number(proxyUrl.port), urlFile ? "url" : "file")
     : undefined;
   if (managed && !/^http:\/\/127\.0\.0\.1:\d+\/?$/.test(rawProxy || "")) {
     throw new Error("vpn-for-omp: managed proxy requires literal 127.0.0.1 and port");
@@ -102,7 +104,7 @@ export default function vpnForOmp(pi: ExtensionAPI) {
   });
   if (managed) {
     pi.registerCommand("vpn-start", {
-      description: "Start the explicitly selected local sing-box profile",
+      description: "Start the explicitly selected sing-box subscription",
       handler: async (_args, ctx) => {
         try {
           assertProxyAllowed();

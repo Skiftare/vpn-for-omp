@@ -120,6 +120,23 @@ try {
     assert.doesNotMatch(output, /direct fixture request rejected: POST/);
     console.log("PASS: managed mode rejects non-literal loopback host");
 
+    const urlFile = join(root, "subscription-url.txt");
+    await writeFile(urlFile, "https://127.0.0.1:1/?token=synthetic-only", {mode:0o600});
+    const urlMode = await run({
+      OMP_VPN_SUBSCRIPTION_URL_FILE: urlFile, OMP_VPN_SUBSCRIPTION_INDEX: "1",
+      OMP_VPN_SING_BOX: process.env.OMP_TEST_SING_BOX,
+    });
+    assert.notEqual(urlMode.code, 0);
+    assert.match(urlMode.stdout + urlMode.stderr, /managed proxy is not ready/);
+    const both = await run({
+      OMP_VPN_SUBSCRIPTION_FILE: file, OMP_VPN_SUBSCRIPTION_URL_FILE: urlFile,
+      OMP_VPN_SUBSCRIPTION_INDEX: "1", OMP_VPN_SING_BOX: process.env.OMP_TEST_SING_BOX,
+    });
+    assert.notEqual(both.code, 0);
+    assert.equal((output.match(/synthetic model request:/g) || []).length, 1);
+    assert.doesNotMatch(output, /direct fixture request rejected: POST/);
+    console.log("PASS: URL-configured alias waits for explicit start, and two sources are rejected");
+
   }
 } finally {
   child.kill("SIGTERM");

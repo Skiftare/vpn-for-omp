@@ -1,0 +1,43 @@
+name: Synthetic tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install pinned test-only dependencies and run
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/vpn-for-omp-test"
+          mkdir -p "$work/plugin"
+          npm install --prefix "$work" --ignore-scripts --no-audit --no-fund --save-exact             --registry=https://registry.npmjs.org             @oven/bun-linux-x64@1.5.0 @oh-my-pi/pi-coding-agent@19.8.15
+          node - "$work/package-lock.json" <<'JS'
+          const assert = require("node:assert/strict");
+          const packages = require(process.argv[2]).packages;
+          assert.equal(packages["node_modules/@oven/bun-linux-x64"].integrity, "sha512-D42dKQKqEJGGJ7ECSHkF8BV2M/nTP6ZJPr1p1ph3LHo79R4WPicLRDewd9O7yLRnExExNmr033YebWE8INHAPg==");
+          assert.equal(packages["node_modules/@oh-my-pi/pi-coding-agent"].integrity, "sha512-qTK/743j6BA03k97+2vlnYQ5jthXfJM168PjtmHECJEvG2nNYbfPyinRQYHZIasbsy/0WKsWjtytJDIDOufnLA==");
+          JS
+          archive="$work/sing-box-1.14.11-linux-amd64.tar.gz"
+          curl --fail --silent --show-error --location --max-time 90 --retry 2             https://github.com/SagerNet/sing-box/releases/download/v1.14.11/sing-box-1.14.11-linux-amd64.tar.gz -o "$archive"
+          echo "4ee312005becc6cdb9315508f42238d2908eac62cde895d2000aa278ec7feeec  $archive" | sha256sum --check
+          tar -xzf "$archive" -C "$work" sing-box-1.14.11-linux-amd64/sing-box
+          cp index.ts managed.ts subscription.ts package.json "$work/plugin/"
+          cp -R test "$work/plugin/"
+          export OMP_TEST_BUN="$work/node_modules/@oven/bun-linux-x64/bin/bun"
+          export OMP_TEST_CLI="$work/node_modules/@oh-my-pi/pi-coding-agent/src/cli.ts"
+          export OMP_TEST_SING_BOX="$work/sing-box-1.14.11-linux-amd64/sing-box"
+          export PATH="$(dirname "$OMP_TEST_BUN"):$PATH"
+          cd "$work/plugin"
+          bun run test
+          bun run test:integration

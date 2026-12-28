@@ -1,7 +1,7 @@
 import { basename, isAbsolute } from "node:path";
 import { randomBytes } from "node:crypto";
 import { createConnection } from "node:net";
-import { readSubscription, subscriptionConfig, type ProxyAuth } from "./subscription";
+import { fetchSubscription, readSubscription, subscriptionConfig, type ProxyAuth } from "./subscription";
 
 type Child = ReturnType<typeof Bun.spawn>;
 type State = "stopped" | "checking" | "starting" | "ready" | "stopping";
@@ -43,8 +43,9 @@ export class ManagedTunnel {
   #epoch = 0;
   #child?: Child;
   #auth?: ProxyAuth;
+  #bootstrap?: AbortController;
 
-  constructor(private binary: string, private file: string, private index: number, private port: number) {
+  constructor(private binary: string, private file: string, private index: number, private port: number, private source: "file" | "url" = "file") {
     if (!isAbsolute(binary) || !/^sing-box(?:\.exe)?$/i.test(basename(binary)) ||
         !isAbsolute(file) || !Number.isSafeInteger(index) || index < 1) {
       throw new Error("vpn-for-omp: managed mode needs an absolute sing-box binary, file and positive index");
@@ -87,8 +88,12 @@ export class ManagedTunnel {
     try {
       const auth = { username: "vpn-for-omp", password: randomBytes(32).toString("base64url") };
       this.#auth = auth;
-      const config = JSON.stringify(subscriptionConfig(await readSubscription(this.file), this.index, this.port, auth));
+      const subscription = this.source === "url"
+        ? await fetchSubscription(this.file, (this.#bootstrap = new AbortController()).signal)
+        : await readSubscription(this.file);
       if (this.#epoch !== epoch) throw new Error();
+      this.#bootstrap = undefined;
+      const config = JSON.stringify(subscriptionConfig(subscription, this.index, this.port, auth));
       const check = this.#child = this.#spawn("check", config);
       if (!(await waitExit(check, 5000)) || check.exitCode !== 0 || this.#epoch !== epoch) throw new Error();
       this.#child = undefined;
@@ -121,6 +126,8 @@ export class ManagedTunnel {
     ++this.#epoch;
     this.#state = "stopping"; // Refuse new inference before signaling the child.
     this.#auth = undefined;
+    this.#bootstrap?.abort();
+    this.#bootstrap = undefined;
     const child = this.#child;
     if (child) {
       if (child.exitCode === null) child.kill();
