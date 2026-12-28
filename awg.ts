@@ -78,6 +78,12 @@ export function awgConfig(profile: string, port: number, auth: ProxyAuth): strin
   if (!["PrivateKey", "Address", "DNS"].every(k => sections.Interface.has(k)) ||
       !["PublicKey", "Endpoint", "AllowedIPs"].every(k => sections.Peer.has(k)) ||
       !obfuscation.some(k => sections.Interface.has(k))) fail();
+  // The pinned backend bounds junk-packet count/sizes, but its pair check
+  // only compares explicitly supplied min/max. Refuse ambiguous defaults.
+  const jc = sections.Interface.get("Jc"), jmin = sections.Interface.get("Jmin"), jmax = sections.Interface.get("Jmax");
+  if ((jmin === undefined) !== (jmax === undefined) ||
+      (jc !== undefined && (Number(jc) < 1 || Number(jc) > 128 || jmin === undefined)) ||
+      (jmin !== undefined && jmax !== undefined && (Number(jmin) > Number(jmax) || Number(jmax) > 1280))) fail();
   const format = (name: keyof typeof sections) => `[${name}]\n` + [...sections[name]].map(([k, v]) => `${k} = ${v}\n`).join("");
   return format("Interface") + "\n" + format("Peer") +
     `\n[http]\nBindAddress = 127.0.0.1:${port}\nUsername = ${auth.username}\nPassword = ${auth.password}\n`;

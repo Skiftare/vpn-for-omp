@@ -45,6 +45,9 @@ test("AWG profile rejects section/option injection, unsupported fields and ambig
     profile.replace("I1 = <b 0x0102><r 10><t>", "I1 = <r 9999>"),
     profile.replace("I1 = <b 0x0102><r 10><t>", "I1 = <b 0x01>\n[Resolve]"),
     profile.replace("Jc = 2", "Jc = 02"), profile.replace("H1 = 11-20", "H1 = 20-11"),
+    profile.replace("Jmin = 40\n", ""), profile.replace("Jmax = 80\n", ""),
+    profile.replace("Jmin = 40\nJmax = 80\n", ""), profile.replace("Jmin = 40", "Jmin = 81"),
+    profile.replace("Jmax = 80", "Jmax = 1281"), profile.replace("Jc = 2", "Jc = 129"), profile.replace("Jc = 2", "Jc = 0"),
   ]) expect(() => awgConfig(bad, 38271, auth)).toThrow("unsupported or invalid AmneziaWG profile");
   expect(() => awgConfig(profile, 38271, { username: auth.username, password: "bad\n[http]" })).toThrow();
 });
